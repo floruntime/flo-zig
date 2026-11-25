@@ -621,9 +621,23 @@ defer history.deinit();
 for (history.events) |e| std.debug.print("{d} {s}: {s}\n", .{ e.timestamp_ms, e.event_type, e.detail });
 
 // An action's definition, its runs by status and how long completed ones took
+// (latency_count of them, the newest only when latency_sampled)
 var info = try actions.info("send-email", .{});
 defer info.deinit();
-std.debug.print("{d} ready, lease {d} ms\n", .{ info.ready, info.timeout_ms });
+std.debug.print("{d} pending, {d} running, lease {d} ms\n", .{ info.pending, info.running, info.timeout_ms });
+
+// The action's runs, newest first, a page at a time (limit 1 to 1024, null
+// for the server's 100). A page can hold none while more follow: ask again
+// with its cursor as `after` until the cursor is null. Copy the cursor's
+// run id out before freeing the page.
+var page = try actions.listRuns("send-email", .{ .limit = 100 });
+defer page.deinit();
+for (page.runs) |r| std.debug.print("{s} {s}\n", .{ r.run_id, @tagName(r.status) });
+
+// Delete an ended run and its history. One that hasn't ended is
+// error.BadRequest with lastError().?.reason == .run_live; one the server
+// doesn't hold, a resent delete included, error.NotFound.
+try actions.runDelete(invoked.run_id, .{});
 ```
 
 Invoke has no priority, delay or idempotency key; see
@@ -731,7 +745,14 @@ try workflow.signal(run_id, "approval", "{\"approved\": true}", .{});
 
 // Cancel a running workflow
 try workflow.cancel(run_id, "no longer needed", .{});
+
+// Delete the ended run and its history; its id and idempotency key may then
+// start a new run. A run that hasn't ended is error.BadRequest with
+// lastError().?.reason == .run_live: cancel it first.
+try workflow.runDelete(run_id, .{});
 ```
+
+A `listRuns` page can hold no runs while `has_more` is set: read on until it isn't.
 
 `workflow.history` and `actions.history` answer the same page (`RunHistoryPage`).
 `RunHistoryOptions` fields left null take the server's defaults: 100 events, oldest

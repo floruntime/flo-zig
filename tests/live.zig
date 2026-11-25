@@ -317,11 +317,14 @@ test "status codes and refusal reasons are the server's" {
     try expectSameNames(flo.StatusCode, parsed.value, "statuses");
     try expectSameNames(flo.Reason, parsed.value, "reasons");
 
-    // Every op the table codes is one this SDK sends as a table op, under
-    // the same code; ops it doesn't send are skipped.
+    // Every op the table codes is one this SDK names, under the same code,
+    // and sends as a table op.
     for (parsed.value.object.get("ops").?.array.items) |op| {
         const code: u16 = @intCast(op.object.get("code").?.integer);
-        const known = std.enums.tagName(flo.OpCode, @enumFromInt(code)) orelse continue;
+        const known = std.enums.tagName(flo.OpCode, @enumFromInt(code)) orelse {
+            std.debug.print("{s} (0x{x}) is on the server's table; this SDK has no op code for it\n", .{ op.object.get("name").?.string, code });
+            return error.Drift;
+        };
         if (!flo.wire.isTableOp(@enumFromInt(code))) {
             std.debug.print("{s} (0x{x}) is a table op on the server; this SDK sends it as {s} with a value\n", .{ op.object.get("name").?.string, code, known });
             return error.Drift;
@@ -720,9 +723,68 @@ test "live: action round trip" {
     defer info.deinit();
     try testing.expectEqual(@as(u64, 5000), info.timeout_ms);
     try testing.expectEqual(@as(u32, 3), info.max_attempts);
-    try testing.expectEqual(@as(u64, 0), info.ready);
-    try testing.expectEqual(@as(?u64, 2), info.completed);
+    try testing.expectEqual(@as(u64, 0), info.pending);
+    try testing.expectEqual(@as(u64, 0), info.running);
+    try testing.expectEqual(@as(u64, 2), info.completed);
+    try testing.expectEqual(@as(u64, 2), info.latency_count);
     try testing.expectError(flo.FloError.NotFound, actions.info("no-such-action", .{}));
+}
+
+test "live: listRuns pages an action's runs newest first, each once, and a run is deleted only once it ends" {
+    var live: Live = .{ .client = undefined };
+    try live.init();
+    defer live.deinit();
+    var actions = flo.Actions.init(&live.client);
+    try actions.registerAction("echo", .user, .{});
+    var ids: [5][]const u8 = undefined;
+    var made: usize = 0;
+    defer for (ids[0..made]) |id| testing.allocator.free(id);
+    while (made < ids.len) : (made += 1) {
+        var invoked = try actions.invoke("echo", "x", .{});
+        ids[made] = try testing.allocator.dupe(u8, invoked.run_id);
+        invoked.deinit();
+    }
+    var task = try awaitOne(&actions, "w1", null);
+    defer task.deinit();
+    try actions.complete("w1", task.delivery(), "done", .{});
+
+    var seen: usize = 0;
+    var last_at: i64 = std.math.maxInt(i64);
+    var after_buf: [64]u8 = undefined;
+    var after: ?flo.ActionRunCursor = null;
+    var pages: usize = 0;
+    while (true) : (pages += 1) {
+        try testing.expect(pages < 10);
+        var page = try actions.listRuns("echo", .{ .limit = 2, .after = after });
+        defer page.deinit();
+        try testing.expect(page.runs.len <= 2);
+        for (page.runs) |r| {
+            try testing.expect(r.created_at_ms <= last_at);
+            last_at = r.created_at_ms;
+            var found = false;
+            for (ids) |id| found = found or std.mem.eql(u8, id, r.run_id);
+            try testing.expect(found);
+            const done = std.mem.eql(u8, r.run_id, task.run_id);
+            try testing.expectEqual(if (done) flo.RunStatus.completed else flo.RunStatus.pending, r.status);
+            try testing.expectEqual(done, r.completed_at_ms != null);
+            seen += 1;
+        }
+        const c = page.cursor orelse break;
+        @memcpy(after_buf[0..c.run_id.len], c.run_id);
+        after = .{ .created_at_ms = c.created_at_ms, .run_id = after_buf[0..c.run_id.len] };
+    }
+    try testing.expectEqual(ids.len, seen);
+
+    const live_run = if (std.mem.eql(u8, ids[0], task.run_id)) ids[1] else ids[0];
+    try testing.expectError(flo.FloError.BadRequest, actions.runDelete(live_run, .{}));
+    try testing.expectEqual(flo.Reason.run_live, live.client.lastError().?.reason);
+    try actions.runDelete(task.run_id, .{});
+    try testing.expectError(flo.FloError.NotFound, actions.getStatus(task.run_id, .{}));
+    try testing.expectError(flo.FloError.NotFound, actions.runDelete(task.run_id, .{}));
+    var info = try actions.info("echo", .{});
+    defer info.deinit();
+    try testing.expectEqual(@as(u64, ids.len - 1), info.pending);
+    try testing.expectEqual(@as(u64, 0), info.completed);
 }
 
 test "live: an action run's status holds a preview of a long result, and its history the whole, a page at a time" {
@@ -1337,6 +1399,47 @@ fn freeRuns(runs: *std.ArrayList(ListedRun)) void {
         testing.allocator.free(r.workflow);
     }
     runs.deinit(testing.allocator);
+}
+
+test "live: a workflow run is deleted only once it ends" {
+    var live: Live = .{ .client = undefined };
+    try live.init();
+    defer live.deinit();
+    var workflow = flo.Workflow.init(&live.client);
+    try createWaitingWorkflow(&workflow, "rd-wf");
+    const id = try workflow.start(testing.allocator, "rd-wf", "{}", .{});
+    defer testing.allocator.free(id);
+    try testing.expectError(flo.FloError.BadRequest, workflow.runDelete(id, .{}));
+    try testing.expectEqual(flo.Reason.run_live, live.client.lastError().?.reason);
+    try workflow.cancel(id, null, .{});
+    try workflow.runDelete(id, .{});
+    try testing.expectError(flo.FloError.NotFound, workflow.status(testing.allocator, id, .{}));
+    try testing.expectError(flo.FloError.NotFound, workflow.runDelete(id, .{}));
+}
+
+test "live: a workflow run started with a client-chosen id is deleted on whichever shard its workflow is, and the id may start again" {
+    var live: Live = .{ .client = undefined };
+    try live.init();
+    defer live.deinit();
+    var workflow = flo.Workflow.init(&live.client);
+    for ([_][]const u8{ "a", "b", "c", "d", "e", "f" }) |w| {
+        var name_buf: [16]u8 = undefined;
+        var id_buf: [16]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buf, "rdc-{s}", .{w});
+        const id = try std.fmt.bufPrint(&id_buf, "chosen-{s}", .{w});
+        try createWaitingWorkflow(&workflow, name);
+        const got = try workflow.start(testing.allocator, name, "{}", .{ .run_id = id });
+        testing.allocator.free(got);
+        try testing.expectError(flo.FloError.BadRequest, workflow.runDelete(id, .{}));
+        try testing.expectEqual(flo.Reason.run_live, live.client.lastError().?.reason);
+        try workflow.cancel(id, null, .{});
+        try workflow.runDelete(id, .{});
+        try testing.expectError(flo.FloError.NotFound, workflow.status(testing.allocator, id, .{}));
+        try testing.expectError(flo.FloError.NotFound, workflow.runDelete(id, .{}));
+        const again = try workflow.start(testing.allocator, name, "{}", .{ .run_id = id });
+        defer testing.allocator.free(again);
+        try testing.expectEqualStrings(id, again);
+    }
 }
 
 test "live: workflow listRuns pages every run back exactly once, newest first" {

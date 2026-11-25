@@ -236,7 +236,8 @@ pub fn isTableOp(op: OpCode) bool {
         .kv_put, .kv_get, .kv_mget, .kv_delete, .kv_scan, .kv_history, .kv_incr, .kv_json_get, .kv_json_set, .kv_json_del, .kv_txn_begin, .kv_txn_commit, .kv_txn_rollback, .kv_expire, .kv_exists => true,
         .stream_group_list, .stream_group_members, .stream_group_steal, .stream_group_dlq_list, .stream_group_dlq_requeue, .stream_group_dlq_delete, .queue_peek, .queue_dequeue, .queue_complete, .queue_fail, .queue_touch, .queue_dlq_list, .queue_dlq_requeue, .queue_dlq_delete => true,
         .action_status, .action_await, .action_complete, .action_fail, .action_touch, .action_info, .action_history => true,
-        .workflow_history => true,
+        .action_list_runs, .action_run_delete => true,
+        .workflow_history, .workflow_run_delete => true,
         .worker_list, .worker_info, .processing_remove => true,
         .ts_read, .ts_info => true,
         else => false,
@@ -464,7 +465,7 @@ test "serializeRequest basic" {
     const header = @as(*align(1) const RequestHeader, @ptrCast(serialized.ptr)).*;
     try std.testing.expectEqual(types.MAGIC, header.magic);
     try std.testing.expectEqual(types.VERSION, header.version);
-    try std.testing.expectEqual(@as(u64, 0xaaef4dfa38d45632), header.table_hash);
+    try std.testing.expectEqual(@as(u64, 0x3d5d24f04b93fe12), header.table_hash);
     try std.testing.expectEqual(@as(u64, 42), header.request_id);
 }
 

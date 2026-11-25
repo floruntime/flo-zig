@@ -1685,7 +1685,7 @@ test "a limit notice logs each reason once until cleared, even when reasons alte
     };
     var n: types.LimitNotice = .{};
     // A reason this SDK predates is a reason of its own.
-    const newer: types.Reason = @enumFromInt(39);
+    const newer: types.Reason = @enumFromInt(40);
     var f: Fake = .{ .reason = newer };
     for (0..3) |_| {
         f.reason = newer;

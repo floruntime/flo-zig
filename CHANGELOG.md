@@ -2,7 +2,26 @@
 
 ## Unreleased
 
-- The server's op table hash is now `0xaaef4dfa38d45632`, the hash of flo `0bc90b34`; this SDK and older servers refuse each other.
+- The server's op table hash is now `0x3d5d24f04b93fe12`, the hash of flo `bf2204b2` (v0.1.0-dev.24); this SDK and older servers refuse each other.
+- New `Actions.listRuns` (`0x304`): a page of an action's runs, newest first
+  (`ActionRunListPage`: `runs`, each `run_id`, `status`, `created_at_ms`,
+  `started_at_ms` and `completed_at_ms`, then the `cursor` to pass as the
+  next `after`, null on the last page). `limit` is 1 to 1024
+  (`MAX_ACTION_LIST_RUNS`); one outside it, or a cursor with no run id, is
+  refused as `BadRequest` before sending. A page can hold none while more
+  follow.
+- New `Actions.runDelete` (`0x311`) and `Workflow.runDelete` (`0x34B`):
+  delete an ended run and its history. A run that hasn't ended is
+  `BadRequest` with the new reason `run_live` (39); a run the server doesn't
+  hold is `NotFound`.
+- **Breaking:** `ActionInfo` follows the server's new answer: `pending`,
+  `running`, `completed`, `failed` and `timed_out` are plain counts of every
+  run; `latency_count` is a plain count and `latency_sampled` says the
+  latencies are of the newest completed runs only. `ready`, `ready_capped`
+  and `too_many_runs` are gone.
+- A workflow `listRuns` page can hold no runs while `has_more` is set.
+- The live drift test now also fails on an op on the server's table that
+  this SDK has no op code for.
 - **Breaking:** `Workflow.history` returns a `RunHistoryPage`, not raw bytes,
   and takes `RunHistoryOptions` (`WorkflowHistoryOptions` is gone): `limit`,
   `cursor` and `newest_first`, each null for the server's default (100

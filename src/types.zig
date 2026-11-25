@@ -15,7 +15,7 @@ pub const VERSION: u8 = 0x03;
 /// and its answers carry its own hash, which this SDK refuses. Bump it in
 /// the same commit as FLO_REF in .github/flo-ref.env, so the live tests run
 /// against a server built with it.
-pub const TABLE_HASH: u64 = 0xaaef4dfa38d45632;
+pub const TABLE_HASH: u64 = 0x3d5d24f04b93fe12;
 
 /// Why the server refused a request. Mirrors the server's list. A reason
 /// this SDK predates still decodes, as its number (`_`), with the status
@@ -97,6 +97,9 @@ pub const Reason = enum(u16) {
     /// message, that carried the request, so it never runs, on any node.
     /// The message names the repair's entry and the message's seq.
     skipped_by_repair = 38,
+    /// Status bad request: a run delete named a run that hasn't ended.
+    /// Delete an action run once it ends; cancel a workflow run first.
+    run_live = 39,
 
     _,
 };
@@ -363,6 +366,7 @@ pub const OpCode = enum(u16) {
     action_touch = 0x30D,
     action_info = 0x30F,
     action_history = 0x310,
+    action_run_delete = 0x311,
 
     // ── Workers (0x320 – 0x33F) ──
     worker_register = 0x320,
@@ -384,6 +388,7 @@ pub const OpCode = enum(u16) {
     workflow_disable = 0x348,
     workflow_enable = 0x349,
     workflow_list_definitions = 0x34A,
+    workflow_run_delete = 0x34B,
 
     // ── Processing (0x360 – 0x37F) ──
     processing_submit = 0x360,
@@ -1753,8 +1758,7 @@ pub const ActionRunStatus = struct {
 };
 
 /// An action's definition, its runs by status and how long completed runs
-/// took, from action.info. The counts other than `ready`, and the latency,
-/// are null when `too_many_runs` is set. Free with `deinit`.
+/// took, from action.info. Free with `deinit`.
 pub const ActionInfo = struct {
     owner: []const u8,
     /// Counts registrations.
@@ -1763,17 +1767,17 @@ pub const ActionInfo = struct {
     timeout_ms: u64,
     max_attempts: u32,
     created_at_ms: i64,
-    /// Runs waiting for a worker, counted up to 100,000.
-    ready: u64,
-    /// More runs wait than were counted.
-    ready_capped: bool,
-    /// The action's shard holds more than 10,000 of the namespace's runs.
-    too_many_runs: bool,
-    running: ?u64,
-    completed: ?u64,
-    failed: ?u64,
-    timed_out: ?u64,
-    latency_count: ?u64,
+    /// Runs waiting for a worker.
+    pending: u64,
+    /// Runs a worker holds.
+    running: u64,
+    completed: u64,
+    failed: u64,
+    timed_out: u64,
+    /// The latencies are of the newest completed runs only, not every one.
+    latency_sampled: bool,
+    /// The completed runs the latencies are of; they are null when none.
+    latency_count: u64,
     latency_avg_ms: ?u64,
     latency_p50_ms: ?u64,
     latency_p95_ms: ?u64,
@@ -1851,6 +1855,51 @@ pub const ActionListEntry = struct {
 };
 
 /// A page of a namespace's registered actions.
+/// The most runs one action.list_runs page holds.
+pub const MAX_ACTION_LIST_RUNS: u32 = 1024;
+
+/// Where an action runs page ended: the next page starts after it.
+pub const ActionRunCursor = struct {
+    /// The run's invoke time, in ms since the Unix epoch.
+    created_at_ms: i64,
+    run_id: []const u8,
+};
+
+pub const ActionListRunsOptions = struct {
+    namespace: ?[]const u8 = null,
+    /// The most runs on the page, 1 to 1024 (others are refused as
+    /// BadRequest before sending); null for the server's 100.
+    limit: ?u32 = null,
+    /// The previous page's `cursor`; null for the newest run.
+    after: ?ActionRunCursor = null,
+};
+
+/// One run in an action runs page.
+pub const ActionRunEntry = struct {
+    run_id: []const u8,
+    status: RunStatus,
+    created_at_ms: i64,
+    /// When a worker first took it; null before that.
+    started_at_ms: ?i64,
+    /// When it ended; null while it runs.
+    completed_at_ms: ?i64,
+};
+
+/// A page of an action's runs, newest first. It can hold fewer than the
+/// limit, even none, while `cursor` is set: ask again with it as `after`
+/// until it is null. Free with `deinit`.
+pub const ActionRunListPage = struct {
+    runs: []ActionRunEntry,
+    cursor: ?ActionRunCursor,
+    allocator: std.mem.Allocator,
+
+    pub fn deinit(self: *ActionRunListPage) void {
+        for (self.runs) |r| self.allocator.free(r.run_id);
+        self.allocator.free(self.runs);
+        if (self.cursor) |c| self.allocator.free(c.run_id);
+    }
+};
+
 pub const ActionListPage = struct {
     actions: []ActionListEntry,
     has_more: bool,
@@ -2522,8 +2571,8 @@ test "limit is its own terminal error, its reasons decode by name, and the txn r
     for ([_]u16{ 33, 34, 35 }) |code| try std.testing.expect(std.enums.tagName(Reason, @enumFromInt(code)) == null);
     try std.testing.expect(!@hasField(Reason, "too_many_actions"));
     // One this SDK predates is kept as its number.
-    const next: Reason = @enumFromInt(39);
-    try std.testing.expectEqual(@as(u16, 39), @intFromEnum(next));
+    const next: Reason = @enumFromInt(40);
+    try std.testing.expectEqual(@as(u16, 40), @intFromEnum(next));
     try std.testing.expect(std.enums.tagName(Reason, next) == null);
     try std.testing.expectEqual(Reason.queue_full, @as(Reason, @enumFromInt(36)));
     try std.testing.expectEqual(Reason.group_held_full, @as(Reason, @enumFromInt(37)));

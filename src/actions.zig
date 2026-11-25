@@ -169,6 +169,31 @@ pub const Actions = struct {
         return decodeWorkerInfoAnswer(self.client.allocator, response.data);
     }
 
+    /// A page of an action's runs, newest first. While the page's `cursor`
+    /// is set, ask again with it as `options.after`; a page can hold fewer
+    /// than `limit`, even none, while more follow.
+    /// **Caller owns the returned page and must call `page.deinit()`.**
+    pub fn listRuns(self: *Self, action_name: []const u8, options: types.ActionListRunsOptions) FloError!types.ActionRunListPage {
+        var buf: [MAX_LIST_RUNS_BODY]u8 = undefined;
+        const body = try encodeListRunsBody(&buf, options);
+        var response = try self.client.sendRequest(.action_list_runs, self.client.getNamespace(options.namespace), action_name, body, "");
+        defer response.deinit();
+        if (response.status != .ok) return response.status.toError();
+        return decodeListRunsAnswer(self.client.allocator, response.data);
+    }
+
+    /// Delete an ended run and its history; its id may then name a new run.
+    /// A run that hasn't ended is `FloError.BadRequest`, with
+    /// `client.lastError().?.reason == .run_live`: delete it once it ends. A
+    /// run the server doesn't hold, a delete resent after it applied
+    /// included, is `FloError.NotFound`.
+    pub fn runDelete(self: *Self, run_id: []const u8, options: types.ActionStatusOptions) FloError!void {
+        var response = try self.client.sendRequest(.action_run_delete, self.client.getNamespace(options.namespace), run_id, "", "");
+        defer response.deinit();
+        if (response.status != .ok) return response.status.toError();
+        if (response.data.len != 0) return FloError.IncompleteResponse;
+    }
+
     /// Delete an action.
     pub fn deleteAction(
         self: *Self,
@@ -581,9 +606,9 @@ fn decodeAwaitAnswer(allocator: std.mem.Allocator, data: []const u8) FloError!?t
 }
 
 /// action.info's answer: owner, version, timeout_ms, max_attempts,
-/// created_at_ms, ready, ready_capped, too_many_runs, then running,
-/// completed, failed, timed_out and the latency count, mean, median, p95
-/// and max, each optional.
+/// created_at_ms, pending, running, completed, failed, timed_out,
+/// latency_sampled, latency_count, then the latency mean, median, p95 and
+/// max, each optional.
 fn decodeActionInfo(allocator: std.mem.Allocator, data: []const u8) FloError!types.ActionInfo {
     var r: Reader = .{ .data = data };
     const owner = try r.lenBytes(u16);
@@ -594,14 +619,13 @@ fn decodeActionInfo(allocator: std.mem.Allocator, data: []const u8) FloError!typ
         .timeout_ms = try r.int(u64),
         .max_attempts = try r.int(u32),
         .created_at_ms = try r.int(i64),
-        .ready = try r.int(u64),
-        .ready_capped = try r.boolean(),
-        .too_many_runs = try r.boolean(),
-        .running = try r.opt(u64),
-        .completed = try r.opt(u64),
-        .failed = try r.opt(u64),
-        .timed_out = try r.opt(u64),
-        .latency_count = try r.opt(u64),
+        .pending = try r.int(u64),
+        .running = try r.int(u64),
+        .completed = try r.int(u64),
+        .failed = try r.int(u64),
+        .timed_out = try r.int(u64),
+        .latency_sampled = try r.boolean(),
+        .latency_count = try r.int(u64),
         .latency_avg_ms = try r.opt(u64),
         .latency_p50_ms = try r.opt(u64),
         .latency_p95_ms = try r.opt(u64),
@@ -611,6 +635,73 @@ fn decodeActionInfo(allocator: std.mem.Allocator, data: []const u8) FloError!typ
     try r.end();
     out.owner = try allocator.dupe(u8, owner);
     return out;
+}
+
+/// The longest action run id a runs page or cursor holds.
+const max_action_run_id = 42;
+
+/// action.list_runs' request: limit (present byte, u32), after (present
+/// byte, created_at_ms i64, run u8-length).
+const MAX_LIST_RUNS_BODY = 5 + 1 + 8 + 1 + max_action_run_id;
+
+fn encodeListRunsBody(buf: *[MAX_LIST_RUNS_BODY]u8, options: types.ActionListRunsOptions) FloError![]const u8 {
+    var w: std.Io.Writer = .fixed(buf);
+    if (options.limit) |limit| {
+        if (limit < 1 or limit > types.MAX_ACTION_LIST_RUNS) return FloError.BadRequest;
+        w.writeByte(1) catch unreachable;
+        w.writeInt(u32, limit, .little) catch unreachable;
+    } else w.writeByte(0) catch unreachable;
+    if (options.after) |after| {
+        if (after.run_id.len < 1 or after.run_id.len > max_action_run_id) return FloError.BadRequest;
+        w.writeByte(1) catch unreachable;
+        w.writeInt(i64, after.created_at_ms, .little) catch unreachable;
+        w.writeByte(@intCast(after.run_id.len)) catch unreachable;
+        w.writeAll(after.run_id) catch unreachable;
+    } else w.writeByte(0) catch unreachable;
+    return w.buffered();
+}
+
+/// An action run's smallest encoding: an empty id, status, created_at,
+/// and two absent times.
+const min_action_run = 1 + 1 + 8 + 1 + 1;
+
+/// action.list_runs' answer: [count:u16]([run: u8 length][status:u8]
+/// [created_at_ms:i64][started_at_ms?][completed_at_ms?])*[cursor?], the
+/// cursor [created_at_ms:i64][run: u8 length].
+fn decodeListRunsAnswer(allocator: std.mem.Allocator, data: []const u8) FloError!types.ActionRunListPage {
+    var r: Reader = .{ .data = data };
+    const n = try r.int(u16);
+    if (n > types.MAX_ACTION_LIST_RUNS or @as(usize, n) * min_action_run > r.remaining()) return FloError.IncompleteResponse;
+    const runs = allocator.alloc(types.ActionRunEntry, n) catch return FloError.OutOfMemory;
+    var filled: usize = 0;
+    errdefer {
+        for (runs[0..filled]) |e| allocator.free(e.run_id);
+        allocator.free(runs);
+    }
+    while (filled < n) : (filled += 1) {
+        const id = try r.lenBytes(u8);
+        if (id.len > max_action_run_id) return FloError.IncompleteResponse;
+        const status = std.meta.intToEnum(types.RunStatus, try r.int(u8)) catch return FloError.IncompleteResponse;
+        const created_at_ms = try r.int(i64);
+        const started_at_ms = try r.opt(i64);
+        const completed_at_ms = try r.opt(i64);
+        runs[filled] = .{
+            .run_id = allocator.dupe(u8, id) catch return FloError.OutOfMemory,
+            .status = status,
+            .created_at_ms = created_at_ms,
+            .started_at_ms = started_at_ms,
+            .completed_at_ms = completed_at_ms,
+        };
+    }
+    var cursor: ?types.ActionRunCursor = null;
+    if (try r.boolean()) {
+        const at = try r.int(i64);
+        const id = try r.lenBytes(u8);
+        if (id.len < 1 or id.len > max_action_run_id) return FloError.IncompleteResponse;
+        try r.end();
+        cursor = .{ .created_at_ms = at, .run_id = allocator.dupe(u8, id) catch return FloError.OutOfMemory };
+    } else try r.end();
+    return .{ .runs = runs, .cursor = cursor, .allocator = allocator };
 }
 
 /// The longest worker id an answer carries: the server's key bound.
@@ -1097,17 +1188,17 @@ test "complete and fail refuse a result, error or delay the server would" {
 }
 
 /// action.info's answer: owner "ops", version 2, a 5 s lease, 3 attempts,
-/// 4 ready, counted; 1 running, 7 completed, none failed or timed out, and
+/// 4 pending, 1 running, 7 completed, none failed or timed out; sampled,
 /// 7 measured, 10/9/20/30 ms.
-const test_info_answer = "\x03\x00ops" ++ le(@as(u32, 2)) ++ le(@as(u64, 5000)) ++ le(@as(u32, 3)) ++ le(@as(i64, 1000)) ++ le(@as(u64, 4)) ++ "\x00\x00" ++
-    "\x01" ++ le(@as(u64, 1)) ++ "\x01" ++ le(@as(u64, 7)) ++ "\x01" ++ le(@as(u64, 0)) ++ "\x01" ++ le(@as(u64, 0)) ++
+const test_info_answer = "\x03\x00ops" ++ le(@as(u32, 2)) ++ le(@as(u64, 5000)) ++ le(@as(u32, 3)) ++ le(@as(i64, 1000)) ++
+    le(@as(u64, 4)) ++ le(@as(u64, 1)) ++ le(@as(u64, 7)) ++ le(@as(u64, 0)) ++ le(@as(u64, 0)) ++
     "\x01" ++ le(@as(u64, 7)) ++ "\x01" ++ le(@as(u64, 10)) ++ "\x01" ++ le(@as(u64, 9)) ++ "\x01" ++ le(@as(u64, 20)) ++ "\x01" ++ le(@as(u64, 30));
 
 test "action info reads the definition, the counts and the latency, keyed by the action" {
     var f: Fake = .{ .srv = undefined };
-    // Too many runs to count: everything but ready is none.
-    const sampled = "\x00\x00" ++ le(@as(u32, 1)) ++ le(@as(u64, 300_000)) ++ le(@as(u32, 3)) ++ le(@as(i64, 5)) ++ le(@as(u64, 100_000)) ++ "\x01\x01" ++ "\x00" ** 9;
-    try f.start(&.{ .{ .status = 0, .body = test_info_answer }, .{ .status = 0, .body = sampled } });
+    // None completed: no latencies.
+    const none = "\x00\x00" ++ le(@as(u32, 1)) ++ le(@as(u64, 300_000)) ++ le(@as(u32, 3)) ++ le(@as(i64, 5)) ++ le(@as(u64, 100_000)) ++ "\x00" ** 32 ++ "\x00" ++ le(@as(u64, 0)) ++ "\x00" ** 4;
+    try f.start(&.{ .{ .status = 0, .body = test_info_answer }, .{ .status = 0, .body = none } });
     defer f.stop();
     var actions = Actions.init(&f.client);
     var info = try actions.info("echo", .{});
@@ -1118,24 +1209,103 @@ test "action info reads the definition, the counts and the latency, keyed by the
     try std.testing.expectEqualStrings("ops", info.owner);
     try std.testing.expectEqual(@as(u32, 2), info.version);
     try std.testing.expectEqual(@as(u64, 5000), info.timeout_ms);
-    try std.testing.expectEqual(@as(u64, 4), info.ready);
-    try std.testing.expect(!info.ready_capped and !info.too_many_runs);
-    try std.testing.expectEqual(@as(?u64, 7), info.completed);
-    try std.testing.expectEqual(@as(?u64, 0), info.failed);
+    try std.testing.expectEqual(@as(u64, 4), info.pending);
+    try std.testing.expectEqual(@as(u64, 1), info.running);
+    try std.testing.expectEqual(@as(u64, 7), info.completed);
+    try std.testing.expectEqual(@as(u64, 0), info.failed);
+    try std.testing.expect(info.latency_sampled);
+    try std.testing.expectEqual(@as(u64, 7), info.latency_count);
     try std.testing.expectEqual(@as(?u64, 9), info.latency_p50_ms);
     try std.testing.expectEqual(@as(?u64, 30), info.latency_max_ms);
 
-    var big = try actions.info("echo", .{});
-    defer big.deinit();
-    try std.testing.expect(big.ready_capped and big.too_many_runs);
-    try std.testing.expectEqual(@as(?u64, null), big.running);
-    try std.testing.expectEqual(@as(?u64, null), big.latency_count);
+    var idle = try actions.info("echo", .{});
+    defer idle.deinit();
+    try std.testing.expectEqual(@as(u64, 100_000), idle.pending);
+    try std.testing.expect(!idle.latency_sampled);
+    try std.testing.expectEqual(@as(u64, 0), idle.latency_count);
+    try std.testing.expectEqual(@as(?u64, null), idle.latency_avg_ms);
 }
 
 test "an action info answer cut anywhere or overlong is refused" {
     const data: []const u8 = test_info_answer;
     for (0..data.len) |n| try std.testing.expectError(FloError.IncompleteResponse, decodeActionInfo(std.testing.allocator, data[0..n]));
     try std.testing.expectError(FloError.IncompleteResponse, decodeActionInfo(std.testing.allocator, test_info_answer ++ "\x00"));
+}
+
+/// Two runs, r3 running and r2 completed, then a cursor at r2.
+const test_runs_page = le(@as(u16, 2)) ++
+    "\x02r3\x01" ++ le(@as(i64, 30)) ++ "\x01" ++ le(@as(i64, 31)) ++ "\x00" ++
+    "\x02r2\x02" ++ le(@as(i64, 20)) ++ "\x01" ++ le(@as(i64, 21)) ++ "\x01" ++ le(@as(i64, 22)) ++
+    "\x01" ++ le(@as(i64, 20)) ++ "\x02r2";
+
+test "action listRuns sends its limit and cursor, and reads the runs and the next cursor" {
+    var f: Fake = .{ .srv = undefined };
+    const empty_with_more = le(@as(u16, 0)) ++ "\x01" ++ le(@as(i64, 5)) ++ "\x01x";
+    try f.start(&.{ .{ .status = 0, .body = test_runs_page }, .{ .status = 0, .body = empty_with_more } });
+    defer f.stop();
+    var actions = Actions.init(&f.client);
+    var page = try actions.listRuns("echo", .{ .limit = 2, .after = .{ .created_at_ms = 9, .run_id = "r1" } });
+    defer page.deinit();
+    try std.testing.expectEqual(@as(u16, 0x304), f.srv.last_op);
+    try std.testing.expectEqualStrings("echo", f.srv.lastKey());
+    try std.testing.expectEqualSlices(u8, "\x01" ++ le(@as(u32, 2)) ++ "\x01" ++ le(@as(i64, 9)) ++ "\x02r1", f.srv.lastBody());
+    try std.testing.expectEqual(@as(usize, 2), page.runs.len);
+    try std.testing.expectEqualStrings("r3", page.runs[0].run_id);
+    try std.testing.expectEqual(types.RunStatus.running, page.runs[0].status);
+    try std.testing.expectEqual(@as(?i64, 31), page.runs[0].started_at_ms);
+    try std.testing.expectEqual(@as(?i64, null), page.runs[0].completed_at_ms);
+    try std.testing.expectEqual(@as(?i64, 22), page.runs[1].completed_at_ms);
+    try std.testing.expectEqual(@as(i64, 20), page.cursor.?.created_at_ms);
+    try std.testing.expectEqualStrings("r2", page.cursor.?.run_id);
+
+    // No runs while more follow is a page, not the end.
+    var empty = try actions.listRuns("echo", .{});
+    defer empty.deinit();
+    try std.testing.expectEqualSlices(u8, "\x00\x00", f.srv.lastBody());
+    try std.testing.expectEqual(@as(usize, 0), empty.runs.len);
+    try std.testing.expectEqualStrings("x", empty.cursor.?.run_id);
+}
+
+fn decodeRunsAndFree(a: std.mem.Allocator, data: []const u8) !void {
+    var page = try decodeListRunsAnswer(a, data);
+    page.deinit();
+}
+
+test "an action runs answer cut anywhere, with an unknown status or an empty cursor, or short of memory, is refused and leaks nothing" {
+    const a = std.testing.allocator;
+    const data: []const u8 = test_runs_page;
+    for (0..data.len) |n| try std.testing.expect(std.meta.isError(decodeRunsAndFree(a, data[0..n])));
+    try std.testing.expectError(FloError.IncompleteResponse, decodeRunsAndFree(a, test_runs_page ++ "x"));
+    try std.testing.expectError(FloError.IncompleteResponse, decodeRunsAndFree(a, le(@as(u16, 1)) ++ "\x01r\x06" ++ le(@as(i64, 0)) ++ "\x00\x00\x00"));
+    try std.testing.expectError(FloError.IncompleteResponse, decodeRunsAndFree(a, le(@as(u16, 0)) ++ "\x01" ++ le(@as(i64, 5)) ++ "\x00"));
+    try std.testing.expectError(FloError.IncompleteResponse, decodeRunsAndFree(a, "\xff\xff" ++ test_runs_page[2..]));
+    try std.testing.checkAllAllocationFailures(a, decodeRunsAndFree, .{data});
+}
+
+test "a runs limit outside 1 to 1024, or a cursor with no run id, is refused before sending" {
+    var buf: [MAX_LIST_RUNS_BODY]u8 = undefined;
+    for ([_]u32{ 0, types.MAX_ACTION_LIST_RUNS + 1 }) |limit| try std.testing.expectError(FloError.BadRequest, encodeListRunsBody(&buf, .{ .limit = limit }));
+    try std.testing.expectError(FloError.BadRequest, encodeListRunsBody(&buf, .{ .after = .{ .created_at_ms = 0, .run_id = "" } }));
+    try std.testing.expectError(FloError.BadRequest, encodeListRunsBody(&buf, .{ .after = .{ .created_at_ms = 0, .run_id = "x" ** 43 } }));
+    for ([_]types.OpCode{ .action_list_runs, .action_run_delete, .workflow_run_delete }) |op| try std.testing.expect(wire.isTableOp(op));
+    try std.testing.expectEqual(@as(u16, 0x311), @intFromEnum(types.OpCode.action_run_delete));
+    try std.testing.expectEqual(@as(u16, 0x34B), @intFromEnum(types.OpCode.workflow_run_delete));
+    try std.testing.expectEqual(@as(u16, 39), @intFromEnum(types.Reason.run_live));
+}
+
+test "a run delete is keyed by the run id with an empty body" {
+    var f: Fake = .{ .srv = undefined };
+    try f.start(&.{ .{ .status = 0, .body = "" }, .{ .status = 0, .body = "" } });
+    defer f.stop();
+    var actions = Actions.init(&f.client);
+    try actions.runDelete("act-1", .{});
+    try std.testing.expectEqual(@as(u16, 0x311), f.srv.last_op);
+    try std.testing.expectEqualStrings("act-1", f.srv.lastKey());
+    try std.testing.expectEqualStrings("", f.srv.lastBody());
+    var workflows = @import("workflow.zig").Workflow.init(&f.client);
+    try workflows.runDelete("wfr-1", .{});
+    try std.testing.expectEqual(@as(u16, 0x34B), f.srv.last_op);
+    try std.testing.expectEqualStrings("wfr-1", f.srv.lastKey());
 }
 
 /// A completed run's status answer: started, completed, attempt 2, output "ok", no error,
