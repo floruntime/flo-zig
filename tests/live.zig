@@ -749,6 +749,7 @@ test "live: listRuns pages an action's runs newest first, each once, and a run i
     try actions.complete("w1", task.delivery(), "done", .{});
 
     var seen: usize = 0;
+    var listed = [_]bool{false} ** ids.len;
     var last_at: i64 = std.math.maxInt(i64);
     var after_buf: [64]u8 = undefined;
     var after: ?flo.ActionRunCursor = null;
@@ -761,9 +762,11 @@ test "live: listRuns pages an action's runs newest first, each once, and a run i
         for (page.runs) |r| {
             try testing.expect(r.created_at_ms <= last_at);
             last_at = r.created_at_ms;
-            var found = false;
-            for (ids) |id| found = found or std.mem.eql(u8, id, r.run_id);
-            try testing.expect(found);
+            const at = for (ids, 0..) |id, i| {
+                if (std.mem.eql(u8, id, r.run_id)) break i;
+            } else return error.TestUnexpectedResult;
+            try testing.expect(!listed[at]);
+            listed[at] = true;
             const done = std.mem.eql(u8, r.run_id, task.run_id);
             try testing.expectEqual(if (done) flo.RunStatus.completed else flo.RunStatus.pending, r.status);
             try testing.expectEqual(done, r.completed_at_ms != null);

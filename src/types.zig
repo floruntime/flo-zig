@@ -1774,9 +1774,10 @@ pub const ActionInfo = struct {
     completed: u64,
     failed: u64,
     timed_out: u64,
-    /// The latencies are of the newest completed runs only, not every one.
+    /// Older runs weren't read: the latencies are from the newest 10,000 runs.
     latency_sampled: bool,
-    /// The completed runs the latencies are of; they are null when none.
+    /// The worker-completed runs, among the newest 10,000, the latencies are
+    /// of; they are null while it is 0.
     latency_count: u64,
     latency_avg_ms: ?u64,
     latency_p50_ms: ?u64,
@@ -1854,7 +1855,6 @@ pub const ActionListEntry = struct {
     created_at_ms: i64,
 };
 
-/// A page of a namespace's registered actions.
 /// The most runs one action.list_runs page holds.
 pub const MAX_ACTION_LIST_RUNS: u32 = 1024;
 
@@ -1900,6 +1900,7 @@ pub const ActionRunListPage = struct {
     }
 };
 
+/// A page of a namespace's registered actions.
 pub const ActionListPage = struct {
     actions: []ActionListEntry,
     has_more: bool,
