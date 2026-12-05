@@ -306,6 +306,18 @@ pub const Workflow = struct {
         }
     }
 
+    /// Delete an ended run and its history; its id and idempotency key may
+    /// then start a new run. A run that hasn't ended is
+    /// `FloError.BadRequest`, with `client.lastError().?.reason == .run_live`:
+    /// cancel it first. A run the server doesn't hold, a delete resent after
+    /// it applied included, is `FloError.NotFound`.
+    pub fn runDelete(self: *Self, run_id: []const u8, options: types.WorkflowCancelOptions) FloError!void {
+        var response = try self.client.sendRequest(.workflow_run_delete, self.client.getNamespace(options.namespace), run_id, "", "");
+        defer response.deinit();
+        if (response.status != .ok) return response.status.toError();
+        if (response.data.len != 0) return FloError.IncompleteResponse;
+    }
+
     /// Cancel a running workflow.
     pub fn cancel(
         self: *Self,
