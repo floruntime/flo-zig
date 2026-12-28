@@ -15,6 +15,8 @@ pub const Reply = struct {
     flip_body_byte: bool = false,
     /// The answer header's flags byte.
     flags: u8 = 0,
+    /// OkServer answers with this request id rather than the request's.
+    id: ?u64 = null,
 };
 
 pub const OkServer = struct {
@@ -85,7 +87,7 @@ pub const OkServer = struct {
             var resp = [_]u8{0} ** 32;
             std.mem.writeInt(u32, resp[0..4], types.MAGIC, .little);
             std.mem.writeInt(u32, resp[4..8], @intCast(reply.body.len), .little); // data_len
-            std.mem.writeInt(u64, resp[8..16], request_id, .little);
+            std.mem.writeInt(u64, resp[8..16], reply.id orelse request_id, .little);
             resp[20] = types.VERSION;
             std.mem.writeInt(u64, resp[24..32], types.TABLE_HASH, .little);
             resp[21] = reply.status;
@@ -330,6 +332,8 @@ pub const ScriptServer = struct {
 
     pub fn emptyAnswer(op: types.OpCode) []const u8 {
         return switch (op) {
+            // The key is good; no principal; a key is needed.
+            .system_auth => "\x01\x00\x01",
             .action_await => "\x00",
             .action_touch => "\x00" ** 8,
             // Nothing leased; nothing applied or refused.

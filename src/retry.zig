@@ -6,11 +6,15 @@ const types = @import("types.zig");
 
 /// How often a request the server refused without running it is sent
 /// again. Only a refusal whose status is overloaded or unavailable and whose
-/// body says ran = no is retried: the server says it never ran, so resending
+/// body says ran = no is retried, and a limit with reason start_rate or
+/// starts_busy, which pass in moments: the server says it never ran, so resending
 /// is safe for any operation, writes included. Each retry is a new request
 /// with a new request id; the server routes it afresh.
 pub const RetryPolicy = struct {
     /// Tries in all, the first included; 1 (or 0) turns retrying off.
+    /// Reasons start_rate, starts_busy and keys_behind pass in moments: they
+    /// are retried for 5 seconds, or the client's timeout if shorter,
+    /// whatever the number of tries.
     max_attempts: u32 = 4,
     /// Ceiling of the first wait; each later ceiling doubles, up to
     /// max_backoff_ms. Each wait is uniform in [0, ceiling].
@@ -39,9 +43,25 @@ pub fn nsFromMs(ms: u64) u64 {
 /// as the group's records are acked, nacked or removed, or, at the
 /// shard's cap, as any of the shard's groups and queues, this one
 /// included, drain; not by reading again. Nor is a `ran`
-/// this SDK predates: only `no` is safe to resend.
+/// this SDK predates: only `no` is safe to resend. Of the limits, only the
+/// two on starting runs pass by themselves.
 pub fn isRefusedUnrun(status: types.StatusCode, ran: types.Ran, reason: types.Reason) bool {
+    if (status == .limit) return ran == .no and (reason == .start_rate or reason == .starts_busy);
     return (status == .overloaded or status == .unavailable) and ran == .no and reason != .shard_halted and reason != .group_held_full;
+}
+
+/// How long a refusal that passes by itself is waited out. Tests shorten it.
+pub var passes_within_ms: u64 = 5_000;
+
+/// Whether a refusal the server didn't run is of a kind that passes in
+/// moments, with nothing for anyone to do.
+pub fn passesSoon(reason: types.Reason) bool {
+    return reason == .start_rate or reason == .starts_busy or reason == .keys_behind;
+}
+
+/// Milliseconds since `timer` started.
+pub fn elapsedMs(timer: *std.time.Timer) u64 {
+    return timer.read() / std.time.ns_per_ms;
 }
 
 /// A capped, doubling, fully jittered wait.
@@ -106,6 +126,10 @@ test "isRefusedUnrun: only overloaded or unavailable with ran = no, not a halted
     try std.testing.expect(isRefusedUnrun(.overloaded, .no, @enumFromInt(999)));
     try std.testing.expect(!isRefusedUnrun(.overloaded, @enumFromInt(9), .shard_busy));
     try std.testing.expect(!isRefusedUnrun(.unavailable, .yes, .unclassified));
+    try std.testing.expect(isRefusedUnrun(.limit, .no, .start_rate));
+    try std.testing.expect(!isRefusedUnrun(.limit, .unknown, .start_rate));
+    try std.testing.expect(isRefusedUnrun(.limit, .no, .starts_busy));
+    try std.testing.expect(!isRefusedUnrun(.limit, .no, .memory_share));
     try std.testing.expect(!isRefusedUnrun(.conflict, .no, .unclassified));
     try std.testing.expect(!isRefusedUnrun(.internal_error, .no, .internal));
 }
