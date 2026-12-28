@@ -9,7 +9,7 @@ Add to your `build.zig.zon`:
 ```zig
 .dependencies = .{
     .flo = .{
-        .url = "https://github.com/floruntime/flo-zig/archive/refs/tags/v0.1.0.tar.gz",
+        .url = "https://github.com/floruntime/flo-zig/archive/refs/tags/v0.1.0-dev.N.tar.gz", // the newest release
         .hash = "...",
     },
 },
@@ -44,15 +44,16 @@ pub fn main() !void {
     // KV operations (uses default namespace "myapp")
     var kv = flo.KV.init(&client);
 
-    try kv.put("key", "value", .{});
+    _ = try kv.put("key", "value", .{});
 
-    if (try kv.get("key", .{})) |value| {
-        defer allocator.free(value);
-        std.debug.print("Got: {s}\n", .{value});
+    if (try kv.get("key", .{})) |found| {
+        var got = found;
+        defer got.deinit(allocator);
+        std.debug.print("Got: {s}\n", .{got.value});
     }
 
     // Override namespace for specific operation
-    try kv.put("other-key", "other-value", .{ .namespace = "other-ns" });
+    _ = try kv.put("other-key", "other-value", .{ .namespace = "other-ns" });
 
     // Queue operations
     var queue = flo.Queue.init(&client);
@@ -112,6 +113,40 @@ client.interrupt();
 // Disconnect
 client.disconnect();
 ```
+
+### Keys
+
+A server that asks for keys refuses a client without one. Make a key with
+`flo auth key create` on the server, and give it to the client:
+
+```zig
+var client = flo.Client.init(allocator, "localhost:9000", .{ .api_key = key });
+```
+
+Without `api_key` the client uses `FLO_API_KEY`, if set. If the text isn't a key,
+`connect` returns `error.InvalidApiKey`. The client copies the key, and
+`deinit` wipes the copy. Workers take the same options in their config.
+
+`connect` waits until the server has judged the key. One it refuses returns
+`error.Unauthorized` at once. One it doesn't know yet is asked about for up to 5
+seconds, then returns `error.Unavailable`: connecting again may work.
+
+The connection isn't encrypted, so the client sends a key only to a loopback
+address. To reach a server on another host, use a tunnel that ends on the
+client's machine. If only trusted hosts can reach the network between them, set
+`.trusted_network = true` or `FLO_PLAINTEXT_CLIENTS=trusted-network`. Otherwise
+`connect` returns `error.KeyOffLoopback`, and nothing is sent.
+
+A request refused for its key (`error.Unauthorized`), its role
+(`error.Forbidden`) or its namespace (`error.NoNamespace`) is never sent again,
+and a worker that gets one stops: `start` returns the error.
+
+### Order of requests
+
+A request sees every write that the same connection sent before it to the same
+name on the same shard. No order is promised between different names, shards or
+connections: where it matters, wait for the first answer before sending the next
+request.
 
 ### KV Operations
 
@@ -845,7 +880,11 @@ All operations return `flo.FloError` which includes:
 - `NotFound` - Key/queue/stream not found
 - `BadRequest` - Invalid request
 - `Conflict` - CAS conflict
-- `Unauthorized` - Authentication required
+- `Unauthorized` - The server asks for a key and the client has none (reason `no_key`), or its key doesn't work there (`bad_key`)
+- `Forbidden` - The key's role on the namespace is too low for the request (reason `role_too_low`)
+- `NoNamespace` - The namespace doesn't exist, or the key has no role on it
+- `InvalidApiKey` - `api_key` or `FLO_API_KEY` isn't a Flo key
+- `KeyOffLoopback` - The client has a key and the server isn't on this machine; nothing was sent
 - `Overloaded` - Server overloaded, and the client's retries ran out
 - `RateLimited` - Request rate limit exceeded
 - `Unavailable` - No leader yet, records still being read from disk, or the shard isn't taking writes or is offline, and the client's retries ran out (an offline shard needs an operator)
@@ -853,7 +892,7 @@ All operations return `flo.FloError` which includes:
 - `OutcomePending` - The write committed but hasn't applied, because its shard halted (never retried)
 - `StaleNotFound` - A not-found answer marked stale: `get` or `jsonGet` on a halted shard (the key is missing as of the halt, which isn't the same as missing), or a `stream.read` or `ts.read` whose stream or series the answering node hasn't seen yet. It may exist: read again rather than treat it as gone
 - `StaleReport` - An action complete, fail or touch for a delivery that has moved on (never resent)
-- `Limit` - The node is at a limit on what it holds (status `limit`); `lastError().?.reason` names which: `memory_budget`, which a register or create past memory gets like any other write. The limit is built into the server, not a setting: retrying won't clear it until something is deleted or the node gets more memory, so nothing retries it. It doesn't mean permanent. It never ran
+- `Limit` - The node is at a limit on what it holds (status `limit`); `lastError().?.reason` names which. Retrying won't clear it until something is deleted or the operator raises the limit, so it isn't retried, save `start_rate` (a run started faster than the start rate allows) and `starts_busy` (a shard starting runs as fast as it may), which pass in moments: those are retried for up to 5 seconds, or `timeout_ms` if shorter, then returned. It doesn't mean permanent. It never ran
 - `GroupHeldFull` - A group read took nothing new (status `overloaded`, reason `group_held_full`): the group is at its caps, leased, ready and dead records together, or the shard's queues and groups are at their shared cap. Not retried. It clears as the group's records are acked or nacked, its dead records removed (deleting the group, or a stream trim), or, at the shard's cap, as this group's records and the shard's other groups and queues are acked, consumed or purged
 - `UnexpectedResponse` - Unexpected response format
 - `ServerError` - Generic server error, including status codes this SDK doesn't know
@@ -910,6 +949,12 @@ request is given back after at most about 350 ms of waiting, as
 `error.Overloaded` or `error.Unavailable` with `lastError()` describing the last
 refusal. The request goes again on the same connection; the server routes it
 afresh.
+
+A start refused by the start rate or a busy shard (`start_rate`, `starts_busy`),
+and any request a server still reading its keys refuses (`keys_behind`), pass in
+moments: the client retries these three for up to 5 seconds, or `timeout_ms` if
+shorter, whatever `max_attempts` is (1 still turns retrying off), then returns
+the refusal.
 
 The action and stream workers wait the same way between failed polls, from
 100 ms up to 5 s, starting again from 100 ms after a poll that succeeds; `stop()`

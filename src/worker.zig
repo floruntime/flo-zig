@@ -67,6 +67,10 @@ pub const WorkerConfig = struct {
     machine_id: ?[]const u8 = null,
     /// How its connection retries refused-but-not-run requests.
     retry: retry_mod.RetryPolicy = .{},
+    /// The key its connections present, as `ClientOptions.api_key`.
+    api_key: ?[]const u8 = null,
+    /// As `ClientOptions.trusted_network`.
+    trusted_network: bool = false,
     /// Touch each run every sixth of its lease while the handler runs, from
     /// a thread on a connection of its own; a run is still held at most 12 h
     /// from its delivery. Off by default: a handler that
@@ -250,6 +254,8 @@ pub const ActionWorker = struct {
         var client = Client.init(allocator, config.endpoint, .{
             .namespace = config.namespace,
             .retry = config.retry,
+            .api_key = config.api_key,
+            .trusted_network = config.trusted_network,
         });
         errdefer client.deinit();
 
@@ -337,7 +343,9 @@ pub const ActionWorker = struct {
     /// such as `error.Limit` or `error.BadRequest`, with the reason and
     /// message in `client.lastError()`), so the worker never serves
     /// unregistered: start fails with the limit error; a limit hit while
-    /// running is logged and backed off.
+    /// running is logged and backed off. A poll refused for the key, its
+    /// role or its namespace (`error.Unauthorized`, `error.Forbidden`,
+    /// `error.NoNamespace`) ends the run with that error.
     pub fn start(self: *Self) !void {
         if (self.handlers.count() == 0) {
             return error.NoActionsRegistered;
@@ -410,6 +418,7 @@ pub const ActionWorker = struct {
 
             if (!self.client.isConnected()) {
                 self.reconnect() catch |err| {
+                    if (client_mod.notForThisKey(err)) return self.stopFor(err);
                     std.log.warn("[flo-worker] Reconnect failed: {}, retrying...", .{err});
                     types.pauseUnlessHalted(&self.running, &self.draining, 1_000);
                     continue;
@@ -420,6 +429,7 @@ pub const ActionWorker = struct {
             self.maybeHeartbeat();
 
             self.pollAndExecute() catch |err| {
+                if (client_mod.notForThisKey(err)) return self.stopFor(err);
                 if (client_mod.isConnectionError(err)) {
                     std.log.warn("[flo-worker] Connection lost: {}, reconnecting...", .{err});
                     self.client.disconnect();
@@ -449,6 +459,16 @@ pub const ActionWorker = struct {
         // Tasks still running finish and send their results.
         self.waitIdle();
         std.log.info("[flo-worker] Worker stopped", .{});
+    }
+
+    /// End a run the server refuses for the key, its role or its namespace,
+    /// once the tasks still running have finished: the error start returns.
+    fn stopFor(self: *Self, err: anyerror) anyerror {
+        const said = if (self.client.lastError()) |last| last.message else "";
+        std.log.warn("[flo-worker] Stopping: {}: {s}", .{ err, said });
+        @atomicStore(bool, &self.running, false, .monotonic);
+        self.waitIdle();
+        return err;
     }
 
     /// Open a fresh connection and register on it again. Gives up once the
@@ -726,6 +746,8 @@ pub const ActionWorker = struct {
             .namespace = self.config.namespace,
             .retry = self.config.retry,
             .timeout_ms = self.client.timeout_ms,
+            .api_key = self.client.keyOption(),
+            .trusted_network = self.client.trusted_network,
         });
         const client = &slot.client.?;
         if (!client.isConnected()) client.connect() catch |err| {
@@ -887,6 +909,8 @@ pub const ActionWorker = struct {
             touch_conn.* = Client.init(self.allocator, self.config.endpoint, .{
                 .namespace = self.config.namespace,
                 .retry = self.config.retry,
+                .api_key = self.client.keyOption(),
+                .trusted_network = self.client.trusted_network,
             });
         }
         const client = &touch_conn.*.?;
@@ -2336,4 +2360,82 @@ test "ActionWorker start waits out a registration refused overloaded without run
     thread.join();
     try std.testing.expectEqual(@as(u32, 3), srv.countOf(.worker_register));
     try std.testing.expect(srv.countOf(.action_await) >= 1);
+}
+
+const key_test = struct {
+    const key = "flo_key_" ++ "0123456789abcdef" ** 5;
+
+    fn on(req: []const u8) bool {
+        return req.len > 32 + key.len and req[23] == 1 and std.mem.endsWith(u8, req, key);
+    }
+
+    /// Run `w` until its start returns by itself, with `want`.
+    fn endsWith(w: *ActionWorker, want: anyerror) !void {
+        const thread = try start_test.begin(w);
+        const prompt = start_test.returnedWithin(w, 3000);
+        thread.join();
+        try std.testing.expect(prompt);
+        try std.testing.expectError(want, start_test.result);
+    }
+};
+
+test "ActionWorker presents its key and stops when a poll is refused for it, its role or its namespace" {
+    const cases = [_]struct { @import("test_server.zig").Reply, anyerror }{
+        .{ .{ .status = 7, .body = "\x30\x00\x00no" }, FloError.Unauthorized },
+        .{ .{ .status = 16, .body = "\x33\x00\x00no" }, FloError.Forbidden },
+        .{ .{ .status = 14, .body = "\x0d\x00\x00no" }, FloError.NoNamespace },
+    };
+    for (cases) |c| {
+        var srv = try ScriptServer.listen();
+        srv.rules = &.{.{ .op = .action_await, .action = .{ .reply = c[0] } }};
+        try srv.start();
+        defer srv.deinit();
+        var w = try ActionWorker.init(std.testing.allocator, .{ .endpoint = srv.endpoint, .block_ms = 100, .api_key = key_test.key });
+        defer w.deinit();
+        try w.registerAction("job", test_handlers.ok, .{});
+        try key_test.endsWith(&w, c[1]);
+        try std.testing.expectEqual(1, srv.countOf(.action_await));
+        try std.testing.expect(key_test.on(srv.requestOf(.system_auth, 0)));
+        try std.testing.expect(!w.running);
+    }
+}
+
+test "ActionWorker stops when it connects again and its key is refused" {
+    var srv = try ScriptServer.listen();
+    srv.rules = &.{
+        .{ .op = .action_await, .action = .drop },
+        .{ .op = .system_auth, .nth = 1, .action = .{ .reply = .{ .status = 0, .body = "\x03\x00\x01" } } },
+    };
+    try srv.start();
+    defer srv.deinit();
+    var w = try ActionWorker.init(std.testing.allocator, .{ .endpoint = srv.endpoint, .block_ms = 100, .api_key = key_test.key });
+    defer w.deinit();
+    try w.registerAction("job", test_handlers.ok, .{});
+    try key_test.endsWith(&w, FloError.Unauthorized);
+    try std.testing.expectEqual(1, srv.countOf(.worker_register));
+    try std.testing.expect(key_test.on(srv.requestOf(.system_auth, 1)));
+}
+
+test "ActionWorker's task and touch connections present its key, on the network it trusts" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var srv = try ScriptServer.listen();
+    srv.concurrent = true;
+    try srv.start();
+    defer srv.deinit();
+    // Not a loopback address, so a connection without the trust would fail.
+    var buf: [32]u8 = undefined;
+    const endpoint = try std.fmt.bufPrint(&buf, "0.0.0.0:{d}", .{srv.server.listen_address.getPort()});
+    var w = try ActionWorker.init(std.testing.allocator, .{ .endpoint = endpoint, .api_key = key_test.key, .trusted_network = true });
+    defer w.deinit();
+    var slot: ActionWorker.Slot = .{ .worker = &w };
+    var actions = Actions.init(w.slotClient(&slot));
+    defer slot.client.?.deinit();
+    try actions.deregister("slot", .{});
+    try std.testing.expect(key_test.on(srv.requestOf(.system_auth, 0)));
+
+    var touching: ?Client = null;
+    const task: TaskAssignment = .{ .run_id = "run-1", .namespace = "default", .action = "job", .payload = "", .created_at = 0, .attempt = 1, .lease_ms = 1000, .deliveries = 1, .term = 1, .index = 1, .allocator = std.testing.allocator };
+    _ = w.touchOnce(&touching, &task);
+    defer touching.?.deinit();
+    try std.testing.expect(srv.countOf(.action_touch) == 1 and key_test.on(srv.requestOf(.system_auth, 1)));
 }

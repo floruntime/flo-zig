@@ -84,6 +84,10 @@ pub const StreamWorkerConfig = struct {
     machine_id: ?[]const u8 = null,
     /// How its connection retries refused-but-not-run requests.
     retry: retry_mod.RetryPolicy = .{},
+    /// The key its connections present, as `ClientOptions.api_key`.
+    api_key: ?[]const u8 = null,
+    /// As `ClientOptions.trusted_network`.
+    trusted_network: bool = false,
     /// Touch every record of a batch not yet acked or nacked, the ones
     /// waiting their turn included, every sixth of the lease (at least
     /// 100 ms apart, counted from the batch's arrival), from a thread on a
@@ -243,6 +247,8 @@ pub const StreamWorker = struct {
         var client = Client.init(allocator, config.endpoint, .{
             .namespace = config.namespace,
             .retry = config.retry,
+            .api_key = config.api_key,
+            .trusted_network = config.trusted_network,
         });
         errdefer client.deinit();
 
@@ -304,7 +310,9 @@ pub const StreamWorker = struct {
     /// start fails with the limit error; a limit hit while running is
     /// logged and backed off. A group read answered not found ends the run
     /// with `error.NotFound`: a worker that may start before its stream
-    /// exists should catch it and start again.
+    /// exists should catch it and start again. One refused for the key, its
+    /// role or its namespace (`error.Unauthorized`, `error.Forbidden`,
+    /// `error.NoNamespace`) ends the run with that error too.
     pub fn start(self: *Self) !void {
         const stream_list = self.config.getStreams();
 
@@ -368,6 +376,7 @@ pub const StreamWorker = struct {
 
             if (!self.client.isConnected()) {
                 self.client.reconnectWhile(&self.running, &self.draining) catch |err| {
+                    if (client_mod.notForThisKey(err)) return err;
                     std.log.warn("[flo-stream-worker] Reconnect failed: {}, retrying...", .{err});
                     types.pauseUnlessHalted(&self.running, &self.draining, 1_000);
                     continue;
@@ -387,6 +396,11 @@ pub const StreamWorker = struct {
                 // it, and the caller decides whether to start over.
                 if (err == FloError.NotFound) {
                     std.log.warn("[flo-stream-worker] group read of '{s}' not found: {s}", .{ stream_list[stream_idx], if (self.client.lastError()) |last| last.message else "" });
+                    return err;
+                }
+                // Nor will a refusal for the key, its role or its namespace.
+                if (client_mod.notForThisKey(err)) {
+                    std.log.warn("[flo-stream-worker] Stopping: {}: {s}", .{ err, if (self.client.lastError()) |last| last.message else "" });
                     return err;
                 }
                 if (client_mod.isConnectionError(err)) {
@@ -654,6 +668,8 @@ pub const StreamWorker = struct {
             .namespace = self.config.namespace,
             .retry = self.config.retry,
             .timeout_ms = self.client.timeout_ms,
+            .api_key = self.client.keyOption(),
+            .trusted_network = self.client.trusted_network,
         });
         const client = &slot.client.?;
         if (!client.isConnected()) client.connect() catch |err| {
@@ -851,6 +867,8 @@ pub const StreamWorker = struct {
             self.touch_client = Client.init(self.allocator, self.config.endpoint, .{
                 .namespace = self.config.namespace,
                 .retry = self.config.retry,
+                .api_key = self.client.keyOption(),
+                .trusted_network = self.client.trusted_network,
             });
         }
         const client = &self.touch_client.?;
@@ -1992,4 +2010,84 @@ test "StreamWorker backs off a group read whose group holds too many records, lo
     const reads = srv.countOf(.stream_group_read);
     try std.testing.expect(reads >= 2 and reads <= 8);
     try std.testing.expect(w.limit_notice.logged(.group_held_full));
+}
+
+const key_test = struct {
+    const key = "flo_key_" ++ "0123456789abcdef" ** 5;
+
+    fn on(req: []const u8) bool {
+        return req.len > 32 + key.len and req[23] == 1 and std.mem.endsWith(u8, req, key);
+    }
+};
+
+test "StreamWorker presents its key and stops when a read is refused for it, its role or its namespace" {
+    const ScriptServer = @import("test_server.zig").ScriptServer;
+    const cases = [_]struct { @import("test_server.zig").Reply, anyerror }{
+        .{ .{ .status = 7, .body = "\x30\x00\x00no" }, FloError.Unauthorized },
+        .{ .{ .status = 16, .body = "\x33\x00\x00no" }, FloError.Forbidden },
+        .{ .{ .status = 14, .body = "\x0d\x00\x00no" }, FloError.NoNamespace },
+    };
+    for (cases) |c| {
+        var srv = try ScriptServer.listen();
+        srv.rules = &.{.{ .op = .stream_group_read, .action = .{ .reply = c[0] } }};
+        try srv.start();
+        defer srv.deinit();
+        var w = try StreamWorker.init(std.testing.allocator, .{ .endpoint = srv.endpoint, .stream = "events", .block_ms = 100, .api_key = key_test.key }, drain_gap_test.handle);
+        defer w.deinit();
+        try std.testing.expectError(c[1], w.start());
+        try std.testing.expectEqual(1, srv.countOf(.stream_group_read));
+        try std.testing.expect(key_test.on(srv.requestOf(.system_auth, 0)));
+    }
+}
+
+test "StreamWorker stops when it connects again and its key is refused" {
+    const ScriptServer = @import("test_server.zig").ScriptServer;
+    var srv = try ScriptServer.listen();
+    srv.rules = &.{
+        .{ .op = .stream_group_read, .action = .drop },
+        .{ .op = .system_auth, .nth = 1, .action = .{ .reply = .{ .status = 0, .body = "\x03\x00\x01" } } },
+    };
+    try srv.start();
+    defer srv.deinit();
+    var w = try StreamWorker.init(std.testing.allocator, .{ .endpoint = srv.endpoint, .stream = "events", .block_ms = 100, .api_key = key_test.key }, drain_gap_test.handle);
+    defer w.deinit();
+    try std.testing.expectError(FloError.Unauthorized, w.start());
+}
+
+test "StreamWorker stops when its key may no longer cross" {
+    const ScriptServer = @import("test_server.zig").ScriptServer;
+    var srv = try ScriptServer.listen();
+    srv.rules = &.{.{ .op = .stream_group_read, .action = .drop }};
+    try srv.start();
+    defer srv.deinit();
+    var w = try StreamWorker.init(std.testing.allocator, .{ .endpoint = srv.endpoint, .stream = "events", .block_ms = 100, .api_key = key_test.key }, drain_gap_test.handle);
+    defer w.deinit();
+    // The next connection is dialled somewhere else.
+    w.client.endpoint = "10.0.0.7:1";
+    try std.testing.expectError(FloError.KeyOffLoopback, w.start());
+}
+
+test "StreamWorker's record and touch connections present its key, on the network it trusts" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const ScriptServer = @import("test_server.zig").ScriptServer;
+    var srv = try ScriptServer.listen();
+    srv.concurrent = true;
+    try srv.start();
+    defer srv.deinit();
+    // Not a loopback address, so a connection without the trust would fail.
+    var buf: [32]u8 = undefined;
+    const endpoint = try std.fmt.bufPrint(&buf, "0.0.0.0:{d}", .{srv.server.listen_address.getPort()});
+    var w = try StreamWorker.init(std.testing.allocator, .{ .endpoint = endpoint, .stream = "events", .api_key = key_test.key, .trusted_network = true }, drain_gap_test.handle);
+    defer w.deinit();
+    var slot: StreamWorker.Slot = .{ .worker = &w };
+    var actions = Actions.init(w.slotClient(&slot));
+    defer slot.client.?.deinit();
+    try actions.deregister("slot", .{});
+    try std.testing.expect(key_test.on(srv.requestOf(.system_auth, 0)));
+
+    var record: StreamRecord = undefined;
+    record.id = .{ .timestamp_ms = 1, .sequence = 1 };
+    var toucher: StreamWorker.Toucher = .{ .worker = &w, .stream_name = "events", .lease = .{ .term = 1, .index = 1 }, .arrived = undefined, .interval_ns = 1 };
+    _ = w.touchOnce(&toucher, &.{record});
+    try std.testing.expect(srv.countOf(.stream_group_touch) == 1 and key_test.on(srv.requestOf(.system_auth, 1)));
 }

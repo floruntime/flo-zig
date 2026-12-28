@@ -1,8 +1,36 @@
 # Changelog
 
-## Unreleased
+## 0.1.0-dev.8 - 2026-12-27
 
-- The server's op table hash is now `0x3d5d24f04b93fe12`, the hash of flo `bf2204b2` (v0.1.0-dev.24); this SDK and older servers refuse each other.
+Works with flo v0.1.0-dev.25.
+
+- Clients from before this release don't work with flo v0.1.0-dev.25, nor this
+  one with an older server: upgrade the server and the SDK together.
+- New reasons: `history_quota` (40), `start_rate` (41), `memory_share` (42),
+  `connections_per_address` (43), `unsaved` (44), `earlier_write` (45),
+  `starts_busy` (46), `no_key` (47), `bad_key` (48), `key_not_visible` (49),
+  `keys_behind` (50) and `role_too_low` (51).
+- `ClientOptions.api_key` (and the workers' `api_key`) sets the key the client
+  presents when it connects; without it the client uses `FLO_API_KEY`.
+  `connect` and `reconnect` wait until the server has judged the key: a refused
+  key returns `Unauthorized` at once, and one the server doesn't know yet is
+  asked about for up to 5 seconds, then returns `Unavailable`. A key goes only to a loopback address unless `trusted_network` or
+  `FLO_PLAINTEXT_CLIENTS=trusted-network` says the network is trusted. New
+  errors: `InvalidApiKey`, `KeyOffLoopback`, and `Forbidden` for a role that is
+  too low (status `forbidden`, 16).
+- A worker stops, and `start` returns the error, when its polls are refused for
+  the key, its role or its namespace. Before, it kept asking.
+- The client sends a request refused by the start rate (41), a busy shard (46)
+  or a server still reading its keys (50) again for up to 5 seconds, or
+  `timeout_ms` if shorter, then returns the refusal. Every other `limit` comes
+  straight back.
+- A connection the server won't take (reason `connections_per_address`) returns
+  `Limit`, with the server's reason in `lastError()`, and is dropped. An answer
+  to another request is `IncompleteResponse`.
+
+- Fixed: options of 254 and 255 bytes, such as a long `tags` filter of a
+  time-series query, are read whole.
+- The server's op table hash is now `0xc84007e59c007f95`, the hash of flo v0.1.0-dev.25; this SDK and older servers refuse each other.
 - New `Actions.listRuns` (`0x304`): a page of an action's runs, newest first
   (`ActionRunListPage`: `runs`, each `run_id`, `status`, `created_at_ms`,
   `started_at_ms` and `completed_at_ms`, then the `cursor` to pass as the

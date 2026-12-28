@@ -88,6 +88,11 @@ jobs:
           cd "$RUNNER_TEMP"
           chmod +x flo-bin/flo
           echo "FLO_BINARY=$RUNNER_TEMP/flo-bin/flo" >> "$GITHUB_ENV"
+          # The first admin's key on both servers, and the live tests' own.
+          FLO_ADMIN_KEY=$(./flo-bin/flo auth key generate)
+          echo "::add-mask::$FLO_ADMIN_KEY"
+          echo "FLO_LIVE_API_KEY=$FLO_ADMIN_KEY" >> "$GITHUB_ENV"
+          export FLO_ADMIN_KEY
           echo "FLO_OPS_JSON=$RUNNER_TEMP/flo-ops/ops.json" >> "$GITHUB_ENV"
           mkdir -p flo-data flo-data-fast
           ./flo-bin/flo server start --port 4453 --shards 12 --data-dir "$RUNNER_TEMP/flo-data" > flo-server.log 2>&1 &
@@ -102,6 +107,17 @@ jobs:
             done
             echo "flo server on $port did not start"; cat flo-server.log flo-server-fast.log; exit 1
           done
+      # The server's operator makes them: a client with a key may make only 32
+      # itself, fewer than there are tests.
+      - name: Make the live tests' namespaces
+        run: |
+          cd "$RUNNER_TEMP"
+          made=
+          for i in $(seq 1 120); do
+            ./flo-bin/flo ns create "live-$i" --data-dir "$RUNNER_TEMP/flo-data" > /dev/null
+            made=$made,live-$i
+          done
+          echo "FLO_LIVE_NAMESPACES=${made#,}" >> "$GITHUB_ENV"
       - name: Live tests
         # CI=1 turns a missing server into a failure, not a skip.
         env:

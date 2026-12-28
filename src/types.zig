@@ -8,14 +8,14 @@ const std = @import("std");
 pub const MAGIC: u32 = 0x004F4C46;
 
 /// Protocol version
-pub const VERSION: u8 = 0x03;
+pub const VERSION: u8 = 0x04;
 
 /// The hash of the op table this SDK was built for, written into every
 /// request header. A server built from another table refuses the request,
 /// and its answers carry its own hash, which this SDK refuses. Bump it in
 /// the same commit as FLO_REF in .github/flo-ref.env, so the live tests run
 /// against a server built with it.
-pub const TABLE_HASH: u64 = 0x3d5d24f04b93fe12;
+pub const TABLE_HASH: u64 = 0xc84007e59c007f95;
 
 /// Why the server refused a request. Mirrors the server's list. A reason
 /// this SDK predates still decodes, as its number (`_`), with the status
@@ -100,6 +100,51 @@ pub const Reason = enum(u16) {
     /// Status bad request: a run delete named a run that hasn't ended.
     /// Delete an action run once it ends; cancel a workflow run first.
     run_live = 39,
+    /// Status limit: the namespace's run history on this shard is at its
+    /// part of the quota, or this run's could pass it. Delete ended runs,
+    /// or raise the quota.
+    history_quota = 40,
+    /// Status limit: runs are being started faster than the namespace's
+    /// start rate allows. The client sends the start again after a short
+    /// wait, as it does for overloaded.
+    start_rate = 41,
+    /// Status limit: the namespace's runs are at its limit on this shard,
+    /// or the shard's memory for runs is full. Delete runs to start more,
+    /// or retry later.
+    memory_share = 42,
+    /// Status limit: this client's address already holds as many
+    /// connections as one address may. The server says so on the new
+    /// connection and closes it. Close some, or ask the operator to raise
+    /// max_connections_per_address.
+    connections_per_address = 43,
+    /// On keys and grants: what was asked for isn't known to be on the
+    /// node's disk yet, so a crash now could undo it. Ask again before
+    /// relying on it.
+    unsaved = 44,
+    /// Status overloaded: a write sent earlier on this connection hasn't
+    /// applied yet, so this request was not run. The client retries it; the
+    /// write is answered on its own.
+    earlier_write = 45,
+    /// Status limit: the shard is starting runs as fast as it may, for all
+    /// its namespaces together. The client sends the start again after a
+    /// short wait, as it does for overloaded.
+    starts_busy = 46,
+    /// Status unauthorized: the server asks for a key and this connection
+    /// sent none.
+    no_key = 47,
+    /// Status unauthorized: the key isn't one that works here. The operator
+    /// can see why; the answer doesn't say.
+    bad_key = 48,
+    /// Status unavailable: the key is newer than what this shard has of the
+    /// keys. The client retries it.
+    key_not_visible = 49,
+    /// Status unavailable: the shard can't judge keys until it has the
+    /// newest list of them: it just started, or one was just revoked. The
+    /// client retries it.
+    keys_behind = 50,
+    /// Status forbidden: the key may act on the namespace, but its role
+    /// there is too low for this.
+    role_too_low = 51,
 
     _,
 };
@@ -266,14 +311,31 @@ pub fn logWorkerError(comptime format: []const u8, args: anytype) void {
 pub const OpCode = enum(u16) {
     // ── System (0x000 – 0x00F) ──
     ping = 0x000,
+    /// What the server makes of the connection's key.
+    system_auth = 0x005,
 
     // ── Namespace (0x010 – 0x02F) ──
     namespace_create = 0x010,
     namespace_delete = 0x011,
     namespace_list = 0x012,
     namespace_info = 0x013,
+    namespace_alter = 0x014,
     /// Sent shard to shard, never by a client.
     namespace_ensure = 0x016,
+
+    // Keys and who holds them: served on the server's admin socket alone.
+    auth_principal_create = 0x050,
+    auth_principal_disable = 0x051,
+    auth_principal_enable = 0x052,
+    auth_principal_delete = 0x053,
+    auth_key_create = 0x054,
+    auth_key_revoke = 0x055,
+    auth_key_delete = 0x056,
+    auth_grant = 0x057,
+    auth_ungrant = 0x058,
+    auth_list = 0x059,
+    auth_would_deny = 0x05A,
+    auth_deny_key = 0x05B,
 
     // ── Cluster (0x030 – 0x04F) ──
     cluster_status = 0x030,
@@ -367,6 +429,7 @@ pub const OpCode = enum(u16) {
     action_info = 0x30F,
     action_history = 0x310,
     action_run_delete = 0x311,
+    action_runs_delete = 0x312,
 
     // ── Workers (0x320 – 0x33F) ──
     worker_register = 0x320,
@@ -389,6 +452,7 @@ pub const OpCode = enum(u16) {
     workflow_enable = 0x349,
     workflow_list_definitions = 0x34A,
     workflow_run_delete = 0x34B,
+    workflow_runs_delete = 0x34C,
 
     // ── Processing (0x360 – 0x37F) ──
     processing_submit = 0x360,
@@ -425,10 +489,12 @@ pub const StatusCode = enum(u8) {
     /// answer this; a write creates the namespace.
     no_namespace = 14,
     /// The node or shard is at a limit on what it holds; the reason names
-    /// which. The limits are built into the server, not settings: retrying
-    /// won't clear it until something is deleted (the memory budget: or the
-    /// node is given more memory). It never ran.
+    /// which. Retrying won't clear it until something is deleted or the
+    /// operator raises the limit, save start_rate and starts_busy, which
+    /// pass in moments and which the client sends again. It never ran.
     limit = 15,
+    /// The key's role on the namespace is too low for the request.
+    forbidden = 16,
 
     // The server may send codes this SDK predates; `_` keeps them a value
     // rather than illegal behaviour, and toError maps them to ServerError.
@@ -453,6 +519,7 @@ pub const StatusCode = enum(u8) {
             .outcome_pending => "Committed, not applied: its shard halted; don't resend it unchanged",
             .no_namespace => "No such namespace",
             .limit => "At a limit: delete something first",
+            .forbidden => "Forbidden: the key's role on the namespace is too low",
             // No buffer to format the code into; Client.lastError has it.
             _ => "Unknown status",
         };
@@ -474,6 +541,7 @@ pub const StatusCode = enum(u8) {
             .outcome_pending => FloError.OutcomePending,
             .no_namespace => FloError.NoNamespace,
             .limit => FloError.Limit,
+            .forbidden => FloError.Forbidden,
             else => FloError.ServerError,
         };
     }
@@ -538,6 +606,14 @@ pub const FloError = error{
     /// No bytes moved within the client's timeout (see ClientOptions.timeout_ms).
     Timeout,
 
+    /// `ClientOptions.api_key` or FLO_API_KEY isn't a Flo key. Nothing was
+    /// sent.
+    InvalidApiKey,
+    /// The client has a key and the server isn't on this machine. The
+    /// connection wouldn't be encrypted, so none was made; see
+    /// `ClientOptions.trusted_network`.
+    KeyOffLoopback,
+
     // Protocol errors
     InvalidMagic,
     /// The server was built from another protocol version or op table;
@@ -566,10 +642,18 @@ pub const FloError = error{
     /// The namespace the request names doesn't exist (status no_namespace),
     /// as against a missing key (NotFound). Reads, lists and scans in a
     /// namespace never created return it; a write creates the namespace.
+    /// Any request whose key has no role on the namespace returns it too.
+    /// Never sent again.
     NoNamespace,
     BadRequest,
     Conflict,
+    /// The request was refused for its key: the server asks for one and the
+    /// client has none (reason no_key), or its key doesn't work there
+    /// (reason bad_key). Never sent again.
     Unauthorized,
+    /// The key's role on the namespace is too low for the request (reason
+    /// role_too_low). Never sent again.
+    Forbidden,
     /// Retryable: the server shed load.
     Overloaded,
     RateLimited,
@@ -593,11 +677,11 @@ pub const FloError = error{
     /// says how. Not resent: it would be refused again.
     StaleReport,
     /// The node is at a limit on what it holds (status limit); the reason
-    /// (`Client.lastError`) names which, memory_budget, and its message
-    /// says more. A register or create past memory gets it, like any other
-    /// write. The limit is built into the server, not a setting: retrying
-    /// won't clear it until something is deleted or the node is given more
-    /// memory, so it is never retried. Not permanent. It never ran.
+    /// (`Client.lastError`) names which, and its message says more. Retrying
+    /// won't clear it until something is deleted or the operator raises the
+    /// limit, so it is not retried, save one with reason start_rate or
+    /// starts_busy: those pass in moments, and are returned once the
+    /// client's retries ran out. Not permanent. It never ran.
     Limit,
     /// A group read took nothing new (status overloaded, reason
     /// group_held_full): the group holds as many records as its caps
@@ -2548,12 +2632,13 @@ test "a missing namespace is its own error, not a missing key" {
 test "the op codes match the server's: namespace settings retired, ensure and repair skip known" {
     try std.testing.expect(!@hasField(OpCode, "namespace_config_set"));
     try std.testing.expect(!@hasField(OpCode, "namespace_config_get"));
+    try std.testing.expectEqual(@as(u16, 0x014), @intFromEnum(OpCode.namespace_alter));
     try std.testing.expectEqual(@as(u16, 0x016), @intFromEnum(OpCode.namespace_ensure));
     try std.testing.expectEqual(@as(u16, 0x032), @intFromEnum(OpCode.cluster_promote));
     try std.testing.expectEqual(@as(u16, 0x033), @intFromEnum(OpCode.cluster_remove));
     try std.testing.expectEqual(@as(u16, 0x034), @intFromEnum(OpCode.cluster_repair_skip));
     // A retired code is no longer a name: the old action reports and peek.
-    for ([_]u16{ 0x014, 0x306, 0x307, 0x308, 0x309, 0x17C }) |code| {
+    for ([_]u16{ 0x015, 0x306, 0x307, 0x308, 0x309, 0x17C }) |code| {
         try std.testing.expect(std.enums.tagName(OpCode, @enumFromInt(code)) == null);
     }
     try std.testing.expectEqual(@as(u16, 0x30A), @intFromEnum(OpCode.action_await));
@@ -2567,13 +2652,25 @@ test "limit is its own terminal error, its reasons decode by name, and the txn r
     for ([_]struct { u16, Reason }{
         .{ 18, .keys_not_colocated },
         .{ 32, .memory_budget },
+        .{ 40, .history_quota },
+        .{ 41, .start_rate },
+        .{ 42, .memory_share },
+        .{ 43, .connections_per_address },
+        .{ 44, .unsaved },
+        .{ 45, .earlier_write },
+        .{ 46, .starts_busy },
+        .{ 47, .no_key },
+        .{ 48, .bad_key },
+        .{ 49, .key_not_visible },
+        .{ 50, .keys_behind },
+        .{ 51, .role_too_low },
     }) |c| try std.testing.expectEqual(c[1], std.enums.fromInt(Reason, c[0]).?);
     // The count caps' reasons are gone; nothing after them renumbered.
     for ([_]u16{ 33, 34, 35 }) |code| try std.testing.expect(std.enums.tagName(Reason, @enumFromInt(code)) == null);
     try std.testing.expect(!@hasField(Reason, "too_many_actions"));
     // One this SDK predates is kept as its number.
-    const next: Reason = @enumFromInt(40);
-    try std.testing.expectEqual(@as(u16, 40), @intFromEnum(next));
+    const next: Reason = @enumFromInt(60000);
+    try std.testing.expectEqual(@as(u16, 60000), @intFromEnum(next));
     try std.testing.expect(std.enums.tagName(Reason, next) == null);
     try std.testing.expectEqual(Reason.queue_full, @as(Reason, @enumFromInt(36)));
     try std.testing.expectEqual(Reason.group_held_full, @as(Reason, @enumFromInt(37)));

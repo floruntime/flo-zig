@@ -24,8 +24,32 @@ fn endpoint() ![]const u8 {
     return error.SkipZigTest;
 }
 
+/// The key both servers take, if they ask for one. Not FLO_API_KEY, which the
+/// tests with a stand-in server would send too.
+fn liveKey() ?[]const u8 {
+    const key = env("FLO_LIVE_API_KEY") orelse return null;
+    return if (key.len > 0) key else null;
+}
+
+/// How many of FLO_LIVE_NAMESPACES have been taken.
+var namespaces_taken: usize = 0;
+
 /// A namespace of its own, so tests on one server don't see each other's data.
+/// The next of FLO_LIVE_NAMESPACES, comma-separated, which the server's operator
+/// made for this run: a client with a key may make only 32 itself, fewer than
+/// there are tests.
 fn freshNamespace(buf: []u8) []const u8 {
+    var made = std.mem.tokenizeScalar(u8, env("FLO_LIVE_NAMESPACES") orelse "", ',');
+    for (0..namespaces_taken) |_| _ = made.next();
+    if (made.next()) |name| {
+        namespaces_taken += 1;
+        return name;
+    }
+    return newNamespace(buf);
+}
+
+/// One that nobody has made.
+fn newNamespace(buf: []u8) []const u8 {
     var bytes: [4]u8 = undefined;
     std.crypto.random.bytes(&bytes);
     return std.fmt.bufPrint(buf, "live-{x}", .{std.mem.readInt(u32, &bytes, .little)}) catch unreachable;
@@ -37,8 +61,12 @@ const Live = struct {
     namespace: []const u8 = "",
 
     fn init(self: *Live) !void {
-        self.namespace = freshNamespace(&self.ns_buf);
-        self.client = flo.Client.init(testing.allocator, try endpoint(), .{ .namespace = self.namespace, .timeout_ms = 10_000 });
+        try self.initIn(freshNamespace(&self.ns_buf));
+    }
+
+    fn initIn(self: *Live, namespace: []const u8) !void {
+        self.namespace = namespace;
+        self.client = flo.Client.init(testing.allocator, try endpoint(), .{ .namespace = self.namespace, .timeout_ms = 10_000, .api_key = liveKey() });
         try self.client.connect();
     }
 
@@ -267,7 +295,7 @@ test "live: worker.list with an action lists only the workers that run it" {
     const ep = try endpoint();
     var ns_buf: [32]u8 = undefined;
     const namespace = freshNamespace(&ns_buf);
-    var client = flo.Client.init(testing.allocator, ep, .{ .namespace = namespace, .timeout_ms = 10_000 });
+    var client = flo.Client.init(testing.allocator, ep, .{ .namespace = namespace, .timeout_ms = 10_000, .api_key = liveKey() });
     defer client.deinit();
     try client.connect();
     var actions = flo.Actions.init(&client);
@@ -856,7 +884,7 @@ test "live: a worker runs an invoked action, and the run's status then carries i
     var live: Live = .{ .client = undefined };
     try live.init();
     defer live.deinit();
-    var worker = try flo.ActionWorker.init(std.heap.page_allocator, .{ .endpoint = try endpoint(), .namespace = live.namespace, .block_ms = 1000 });
+    var worker = try flo.ActionWorker.init(std.heap.page_allocator, .{ .endpoint = try endpoint(), .namespace = live.namespace, .api_key = liveKey(), .block_ms = 1000 });
     defer worker.deinit();
     try worker.registerAction("echo", Echo.handle, .{});
     const thread = try std.Thread.spawn(.{}, runWorker, .{&worker});
@@ -908,7 +936,7 @@ test "live: auto_touch keeps a long handler from running twice" {
     defer live.deinit();
     var workers: [2]flo.ActionWorker = undefined;
     for (&workers) |*w| {
-        w.* = try flo.ActionWorker.init(std.heap.page_allocator, .{ .endpoint = try endpoint(), .namespace = live.namespace, .block_ms = 500, .auto_touch = true });
+        w.* = try flo.ActionWorker.init(std.heap.page_allocator, .{ .endpoint = try endpoint(), .namespace = live.namespace, .api_key = liveKey(), .block_ms = 500, .auto_touch = true });
         try w.registerAction("slow", Slow.handle, .{ .timeout_ms = 5000 });
     }
     defer for (&workers) |*w| w.deinit();
@@ -984,7 +1012,7 @@ test "live: worker.list pages a namespace's workers in id order" {
     const ep = try endpoint();
     var ns_buf: [32]u8 = undefined;
     const namespace = freshNamespace(&ns_buf);
-    var client = flo.Client.init(testing.allocator, ep, .{ .namespace = namespace, .timeout_ms = 10_000 });
+    var client = flo.Client.init(testing.allocator, ep, .{ .namespace = namespace, .timeout_ms = 10_000, .api_key = liveKey() });
     defer client.deinit();
     try client.connect();
     var actions = flo.Actions.init(&client);
@@ -1023,7 +1051,7 @@ test "live: a worker the server removed registers again on its next heartbeat, a
     const ep = try fastExpiryEndpoint();
     var ns_buf: [32]u8 = undefined;
     const namespace = freshNamespace(&ns_buf);
-    var client = flo.Client.init(testing.allocator, ep, .{ .namespace = namespace, .timeout_ms = 10_000 });
+    var client = flo.Client.init(testing.allocator, ep, .{ .namespace = namespace, .timeout_ms = 10_000, .api_key = liveKey() });
     defer client.deinit();
     try client.connect();
 
@@ -1031,6 +1059,7 @@ test "live: a worker the server removed registers again on its next heartbeat, a
     var worker = try flo.ActionWorker.init(std.heap.page_allocator, .{
         .endpoint = ep,
         .namespace = namespace,
+        .api_key = liveKey(),
         .block_ms = 500,
         .concurrency = 2,
         .heartbeat_interval_ms = 4_000,
@@ -1560,7 +1589,7 @@ test "live: stream info of a stream that doesn't exist is not found" {
 
 test "live: a read in a namespace never created is no_namespace" {
     var live: Live = .{ .client = undefined };
-    try live.init();
+    try live.initIn(newNamespace(&live.ns_buf));
     defer live.deinit();
     var kv = flo.KV.init(&live.client);
     try testing.expectError(flo.FloError.NoNamespace, kv.get("k", .{}));
@@ -1595,7 +1624,7 @@ test "live: a stream worker stopped mid-batch abandons the record its stop cut s
     _ = try stream.groupCreate("stopping", "g", .{ .max_deliver = 1 });
     for ([_][]const u8{ "a", "b", "c" }) |p| _ = try stream.append("stopping", p, .{});
 
-    var w = try flo.StreamWorker.init(testing.allocator, .{ .endpoint = try endpoint(), .namespace = live.namespace, .stream = "stopping", .group = "g", .consumer = "c1", .batch_size = 3, .block_ms = 500 }, StopAfterOne.handle);
+    var w = try flo.StreamWorker.init(testing.allocator, .{ .endpoint = try endpoint(), .namespace = live.namespace, .api_key = liveKey(), .stream = "stopping", .group = "g", .consumer = "c1", .batch_size = 3, .block_ms = 500 }, StopAfterOne.handle);
     defer w.deinit();
     StopAfterOne.worker = &w;
     StopAfterOne.handled.store(0, .monotonic);

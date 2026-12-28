@@ -202,7 +202,7 @@ pub const OptionsIterator = struct {
         if (self.offset + 2 > self.data.len) return null;
 
         const tag: OptionTag = @enumFromInt(self.data[self.offset]);
-        const len = self.data[self.offset + 1];
+        const len: usize = self.data[self.offset + 1];
 
         if (self.offset + 2 + len > self.data.len) return null;
 
@@ -232,12 +232,14 @@ pub const OptionsIterator = struct {
 /// and options: the ops in the server's ops.json.
 pub fn isTableOp(op: OpCode) bool {
     return switch (op) {
-        .namespace_create, .namespace_delete, .namespace_list, .namespace_info => true,
+        .system_auth => true,
+        .namespace_create, .namespace_delete, .namespace_list, .namespace_info, .namespace_alter => true,
+        .auth_principal_create, .auth_principal_disable, .auth_principal_enable, .auth_principal_delete, .auth_key_create, .auth_key_revoke, .auth_key_delete, .auth_grant, .auth_ungrant, .auth_list, .auth_would_deny, .auth_deny_key => true,
         .kv_put, .kv_get, .kv_mget, .kv_delete, .kv_scan, .kv_history, .kv_incr, .kv_json_get, .kv_json_set, .kv_json_del, .kv_txn_begin, .kv_txn_commit, .kv_txn_rollback, .kv_expire, .kv_exists => true,
         .stream_group_list, .stream_group_members, .stream_group_steal, .stream_group_dlq_list, .stream_group_dlq_requeue, .stream_group_dlq_delete, .queue_peek, .queue_dequeue, .queue_complete, .queue_fail, .queue_touch, .queue_dlq_list, .queue_dlq_requeue, .queue_dlq_delete => true,
         .action_status, .action_await, .action_complete, .action_fail, .action_touch, .action_info, .action_history => true,
-        .action_list_runs, .action_run_delete => true,
-        .workflow_history, .workflow_run_delete => true,
+        .action_list_runs, .action_run_delete, .action_runs_delete => true,
+        .workflow_history, .workflow_run_delete, .workflow_runs_delete => true,
         .worker_list, .worker_info, .processing_remove => true,
         .ts_read, .ts_info => true,
         else => false,
@@ -338,6 +340,26 @@ pub fn serializeRequest(
     return buffer[0..total_size];
 }
 
+/// Request flag: the payload ends with the client's key.
+pub const REQUEST_HAS_KEY: u8 = 0x01;
+
+/// A key's length: flo_key_ and 80 more letters and digits.
+pub const API_KEY_LEN = 88;
+
+/// Put `key` at the end of the request in `buffer[0..len]`; the buffer has
+/// room for it. One request per connection carries it, the first.
+pub fn appendKey(buffer: []u8, len: usize, key: *const [API_KEY_LEN]u8) []const u8 {
+    const header_size = @sizeOf(RequestHeader);
+    const total = len + API_KEY_LEN;
+    @memcpy(buffer[len..total], key);
+    var header = std.mem.bytesToValue(RequestHeader, buffer[0..header_size]);
+    header.payload_length += API_KEY_LEN;
+    header.flags |= REQUEST_HAS_KEY;
+    header.crc32c = header.computeCRC32C(buffer[header_size..total]);
+    @memcpy(buffer[0..header_size], std.mem.asBytes(&header));
+    return buffer[0..total];
+}
+
 // =============================================================================
 // Response Parsing
 // =============================================================================
@@ -435,6 +457,21 @@ test "OptionsBuilder and Iterator roundtrip" {
     try std.testing.expect(iter.next() == null);
 }
 
+test "OptionsIterator reads past a value of up to 255 bytes, the most an option holds" {
+    const value: [255]u8 = @splat('t');
+    for ([_]usize{ 253, 254, 255 }) |len| {
+        var buffer: [300]u8 = undefined;
+        var builder = OptionsBuilder.init(&buffer);
+        try builder.addBytes(.ts_tags, value[0..len]);
+        try builder.addU32(.block_ms, 5000);
+
+        var iter = OptionsIterator.init(builder.getOptions());
+        try std.testing.expectEqualStrings(value[0..len], iter.next().?.data);
+        try std.testing.expectEqual(@as(?u32, 5000), iter.next().?.asU32());
+        try std.testing.expect(iter.next() == null);
+    }
+}
+
 test "a frame's checksum is CRC32C over the header without its crc32c field, then the body" {
     // The frame flo checks its own checksum against.
     const frame = "\x46\x4c\x4f\x00\x05\x00\x00\x00\x07\x00\x00\x00\x00\x00\x00\x00" ++
@@ -465,7 +502,7 @@ test "serializeRequest basic" {
     const header = @as(*align(1) const RequestHeader, @ptrCast(serialized.ptr)).*;
     try std.testing.expectEqual(types.MAGIC, header.magic);
     try std.testing.expectEqual(types.VERSION, header.version);
-    try std.testing.expectEqual(@as(u64, 0x3d5d24f04b93fe12), header.table_hash);
+    try std.testing.expectEqual(@as(u64, 0xc84007e59c007f95), header.table_hash);
     try std.testing.expectEqual(@as(u64, 42), header.request_id);
 }
 

@@ -29,6 +29,15 @@ pub const ClientOptions = struct {
     /// How a request the server refused without running it is sent again.
     /// `.{ .max_attempts = 1 }` turns retrying off.
     retry: retry.RetryPolicy = .{},
+    /// The key to present on connecting; FLO_API_KEY, if set, when null.
+    /// The client copies it, and `connect` fails with error.InvalidApiKey
+    /// when it isn't a key. The connection isn't encrypted, so a key goes
+    /// only to a loopback address unless `trusted_network`.
+    api_key: ?[]const u8 = null,
+    /// Only trusted hosts can reach the network between the client and the
+    /// server, so a key may cross it unencrypted.
+    /// FLO_PLAINTEXT_CLIENTS=trusted-network says the same.
+    trusted_network: bool = false,
 };
 
 /// Flo client for communicating with the server
@@ -48,6 +57,8 @@ pub const Client = struct {
     foreign_server: ?ForeignServer = null,
     retry: retry.RetryPolicy = .{},
     prng: std.Random.DefaultPrng = std.Random.DefaultPrng.init(0),
+    api_key: ApiKey = .none,
+    trusted_network: bool = false,
 
     const Self = @This();
 
@@ -87,17 +98,36 @@ pub const Client = struct {
             .debug = options.debug,
             .retry = options.retry.normalized(),
             .prng = retry.seededPrng(),
+            .api_key = ApiKey.resolve(options.api_key),
+            .trusted_network = options.trusted_network or environmentTrusts(),
+        };
+    }
+
+    /// The key this client presents, for another client's options; valid
+    /// while this one lives. Text that isn't a key comes back empty, which
+    /// isn't one either.
+    pub fn keyOption(self: *const Self) ?[]const u8 {
+        return switch (self.api_key) {
+            .none => null,
+            .invalid => "",
+            .key => |*k| k,
         };
     }
 
     /// Clean up resources
     pub fn deinit(self: *Self) void {
         self.disconnect();
+        std.crypto.secureZero(u8, std.mem.asBytes(&self.api_key));
+        self.api_key = .none;
     }
 
-    /// Connect to the Flo server
+    /// Connect to the Flo server. With a key, this also waits until the
+    /// server has judged it: a key the server refuses fails with
+    /// error.Unauthorized, and one it can't judge within 5 seconds, or
+    /// timeout_ms if shorter, with error.Unavailable, which may pass.
     pub fn connect(self: *Self) FloError!void {
         if (self.stream != null) return; // Already connected
+        if (self.api_key == .invalid) return FloError.InvalidApiKey;
 
         // Parse endpoint
         var host: []const u8 = undefined;
@@ -123,7 +153,68 @@ pub const Client = struct {
         // Resolve address
         const address = resolveAddress(host, port) catch return FloError.ConnectionFailed;
 
+        // Judged by the address dialled, never the name: a name can point
+        // anywhere.
+        if (self.api_key == .key and !self.trusted_network and !isLoopback(address)) {
+            std.log.warn("[flo] the connection to {f} wouldn't be encrypted, so the key would cross the network in clear; if only trusted hosts can reach that network, set trusted_network or FLO_PLAINTEXT_CLIENTS=trusted-network", .{address});
+            return FloError.KeyOffLoopback;
+        }
+
+        var timer = std.time.Timer.start() catch return FloError.ConnectionFailed;
         self.stream = connectTo(address, self.timeout_ms) catch return FloError.ConnectionFailed;
+        if (self.api_key != .key) return;
+        self.showKey(&timer) catch |err| {
+            self.disconnect();
+            return err;
+        };
+    }
+
+    /// Present the key on a new connection, and return once the server
+    /// accepts it. The server closes a connection that shows no key soon, so
+    /// this doesn't wait for the first request. `timer` started with the
+    /// connect, which timeout_ms bounds.
+    fn showKey(self: *Self, timer: *std.time.Timer) FloError!void {
+        var until = retry.elapsedMs(timer) + retry.passes_within_ms;
+        if (self.timeout_ms != 0) until = @min(until, self.timeout_ms);
+        const policy: retry.RetryPolicy = .{};
+        var wait = retry.Backoff.init(policy.initial_backoff_ms, policy.max_backoff_ms);
+        var with_key = true;
+        while (true) : (with_key = false) {
+            const left: u64 = if (self.timeout_ms == 0) 0 else @max(1, self.timeout_ms -| retry.elapsedMs(timer));
+            // A timeout after the first question: what ran out is the wait for
+            // the key.
+            var resp = self.sendOnce(.system_auth, "", "", "", "", left, with_key) catch |err|
+                return if (err == FloError.Timeout and !with_key) self.keyBehind() else err;
+            defer resp.deinit();
+            if (!resp.isOk()) return resp.status.toError();
+            // The key's state comes first; then its principal, and whether a
+            // key is needed.
+            switch (if (resp.data.len > 0) resp.data[0] else 0) {
+                1 => return,
+                3 => return self.keyError(.unauthorized, .bad_key, "the server doesn't accept this key"),
+                4 => {},
+                else => return FloError.IncompleteResponse,
+            }
+            // No time to ask again after the wait.
+            const ms = wait.next(self.prng.random());
+            if (retry.elapsedMs(timer) + ms >= until) {
+                return self.keyBehind();
+            }
+            std.Thread.sleep(retry.nsFromMs(ms));
+        }
+    }
+
+    fn keyBehind(self: *Self) FloError {
+        return self.keyError(.unavailable, .keys_behind, "the server doesn't know this key yet: try again, and check the key if that lasts");
+    }
+
+    fn keyError(self: *Self, status: StatusCode, reason: types.Reason, message: []const u8) FloError {
+        self.last_error_code = @intFromEnum(status);
+        self.last_error_reason = reason;
+        self.last_error_ran = .no;
+        self.last_error_len = message.len;
+        @memcpy(self.last_error_buf[0..message.len], message);
+        return status.toError();
     }
 
     /// Disconnect from the server
@@ -141,6 +232,8 @@ pub const Client = struct {
 
     /// Reconnect with exponential backoff.
     /// Retries up to ~5 minutes with delays: 1s, 2s, 4s, 8s, 16s, 30s (cap).
+    /// error.InvalidApiKey, error.KeyOffLoopback and error.Unauthorized are
+    /// returned at once.
     pub fn reconnect(self: *Self) FloError!void {
         const always = true;
         return self.reconnectLoop(&always, null, 5 * 60 * 1_000);
@@ -168,7 +261,8 @@ pub const Client = struct {
         var total_ms: u64 = 0;
 
         while (total_ms < max_total_ms and types.goingOn(running, halt)) {
-            self.connect() catch {
+            self.connect() catch |err| {
+                if (notForThisKey(err)) return err;
                 const wait_ms = @min(delay_ms, max_total_ms - total_ms);
                 if (self.debug) {
                     std.log.info("[flo] Reconnect failed, retrying in {d}ms...", .{wait_ms});
@@ -202,7 +296,9 @@ pub const Client = struct {
 
     /// Send a request and receive response (low-level). A request the server
     /// refuses without running it is sent again, as `retry` allows; after
-    /// the last try its refusal is returned like any other.
+    /// the last try its refusal is returned like any other. What passes in
+    /// moments is waited out for up to 5 seconds, however many tries that
+    /// takes.
     pub fn sendRequest(
         self: *Self,
         op_code: OpCode,
@@ -212,14 +308,27 @@ pub const Client = struct {
         options: []const u8,
     ) FloError!wire.RawResponse {
         var wait = retry.Backoff.init(self.retry.initial_backoff_ms, self.retry.max_backoff_ms);
+        const timeout_ms: u64 = if (self.timeout_ms == 0) 0 else @as(u64, self.timeout_ms) + blockingWaitMs(op_code, value, options);
         var attempt: u32 = 1;
-        while (true) : (attempt += 1) {
-            var resp = try self.sendOnce(op_code, namespace, key, value, options);
+        // Started by the first refusal that passes in moments.
+        var passing: ?std.time.Timer = null;
+        while (true) {
+            var resp = try self.sendOnce(op_code, namespace, key, value, options, timeout_ms, false);
             // last_error_ran is set only when the refusal's body decoded.
-            if (attempt >= self.retry.max_attempts or self.last_error_code != @intFromEnum(resp.status) or
+            if (self.retry.max_attempts <= 1 or self.last_error_code != @intFromEnum(resp.status) or
                 !retry.isRefusedUnrun(resp.status, self.last_error_ran, self.last_error_reason)) return resp;
+            var ms = wait.next(self.prng.random());
+            if (retry.passesSoon(self.last_error_reason)) {
+                if (passing == null) passing = std.time.Timer.start() catch return resp;
+                const within = if (self.timeout_ms == 0) retry.passes_within_ms else @min(retry.passes_within_ms, self.timeout_ms);
+                const left = within -| retry.elapsedMs(&passing.?);
+                if (left == 0) return resp;
+                ms = @min(ms, left);
+            } else {
+                attempt += 1;
+                if (attempt > self.retry.max_attempts) return resp;
+            }
             resp.deinit();
-            const ms = wait.next(self.prng.random());
             if (self.debug) std.log.info("[flo] status {d}, not run: retrying in {d}ms", .{ self.last_error_code, ms });
             std.Thread.sleep(retry.nsFromMs(ms));
         }
@@ -228,7 +337,7 @@ pub const Client = struct {
     /// Whether err is a refusal of the last request that the server says it
     /// didn't run, of a kind worth trying again later.
     pub fn refusedUnrun(self: *const Self, err: anyerror) bool {
-        if (err != FloError.Overloaded and err != FloError.Unavailable) return false;
+        if (err != FloError.Overloaded and err != FloError.Unavailable and err != FloError.Limit) return false;
         const last = self.lastError() orelse return false;
         return retry.isRefusedUnrun(@enumFromInt(last.code), last.ran, last.reason);
     }
@@ -265,6 +374,7 @@ pub const Client = struct {
     }
 
     /// Send a request once, under a new request id, and receive its response.
+    /// `timeout_ms` bounds the socket's silence (0 = no bound).
     fn sendOnce(
         self: *Self,
         op_code: OpCode,
@@ -272,18 +382,22 @@ pub const Client = struct {
         key: []const u8,
         value: []const u8,
         options: []const u8,
+        timeout_ms: u64,
+        with_key: bool,
     ) FloError!wire.RawResponse {
         const stream = self.stream orelse return FloError.NotConnected;
         self.last_error_code = 0;
 
         // Serialize request: small ones on the stack, the rest on the heap.
-        const size = wire.requestSize(op_code, namespace, key, value, options);
+        const plain_size = wire.requestSize(op_code, namespace, key, value, options);
+        const size = if (with_key) plain_size + wire.API_KEY_LEN else plain_size;
         if (size > max_request_size) return FloError.PayloadTooLarge;
         var stack_buf: [8192]u8 = undefined;
         const heap_buf: ?[]u8 = if (size > stack_buf.len) try self.allocator.alloc(u8, size) else null;
         defer if (heap_buf) |b| self.allocator.free(b);
-        const serialized = try wire.serializeRequest(
-            heap_buf orelse &stack_buf,
+        const buf = heap_buf orelse &stack_buf;
+        var serialized = try wire.serializeRequest(
+            buf,
             self.request_id,
             op_code,
             namespace,
@@ -291,17 +405,32 @@ pub const Client = struct {
             value,
             options,
         );
+        if (with_key) serialized = wire.appendKey(buf, serialized.len, &self.api_key.key);
+        defer if (with_key) std.crypto.secureZero(u8, buf[plain_size..size]);
+        const request_id = self.request_id;
         self.request_id += 1;
 
-        const timeout_ms: u64 = if (self.timeout_ms == 0) 0 else @as(u64, self.timeout_ms) + blockingWaitMs(op_code, value, options);
         setSocketTimeout(stream.handle, timeout_ms) catch {
             self.disconnect();
             return FloError.ConnectionFailed;
         };
 
         // Send
-        stream.writeAll(serialized) catch |err| return self.sendFailed(err);
+        stream.writeAll(serialized) catch |err| {
+            // A server that closed on this client may have said why first.
+            if (err != error.WouldBlock) {
+                if (self.readAnswer(stream, request_id)) |answer| {
+                    var resp = answer;
+                    resp.deinit();
+                } else |refused| if (self.lastError() != null) return refused;
+            }
+            return self.sendFailed(err);
+        };
+        return self.readAnswer(stream, request_id);
+    }
 
+    /// Read the answer to request `request_id`.
+    fn readAnswer(self: *Self, stream: std.net.Stream, request_id: u64) FloError!wire.RawResponse {
         // Read response header
         var header_buf: [@sizeOf(wire.ResponseHeader)]u8 = undefined;
         readExact(stream, &header_buf) catch |err| return self.readFailed(err);
@@ -365,6 +494,16 @@ pub const Client = struct {
             self.last_error_len = @min(message.len, self.last_error_buf.len);
             @memcpy(self.last_error_buf[0..self.last_error_len], message[0..self.last_error_len]);
         }
+        if (response_header.request_id != request_id) {
+            // The server answers a request it can't parse with id 0, as it
+            // does a connection it won't take, and then closes: lastError
+            // says why. Any other id is a stream out of step.
+            if (data.len > 0) self.allocator.free(data);
+            self.disconnect();
+            if (response_header.request_id == 0 and response_header.status != 0) return response_header.getStatus().toError();
+            self.last_error_code = 0;
+            return FloError.IncompleteResponse;
+        }
 
         return wire.RawResponse{
             .status = response_header.getStatus(),
@@ -421,6 +560,87 @@ pub const Client = struct {
         return override orelse self.namespace;
     }
 };
+
+/// The key a client presents.
+const ApiKey = union(enum) {
+    none,
+    /// Text was given and isn't a key; it isn't kept.
+    invalid,
+    key: [wire.API_KEY_LEN]u8,
+
+    /// `option`, else FLO_API_KEY.
+    fn resolve(option: ?[]const u8) ApiKey {
+        if (option) |text| return parse(text);
+        var env: Env = .{};
+        defer env.wipe();
+        const text = env.read("FLO_API_KEY") catch return .invalid;
+        return if (std.mem.trim(u8, text, &std.ascii.whitespace).len == 0) .none else parse(text);
+    }
+
+    fn parse(text: []const u8) ApiKey {
+        const prefix = "flo_key_";
+        const key = std.mem.trim(u8, text, &std.ascii.whitespace);
+        if (key.len != wire.API_KEY_LEN or !std.mem.startsWith(u8, key, prefix)) return .invalid;
+        for (key[prefix.len..]) |c| switch (c) {
+            '0'...'9', 'a'...'f' => {},
+            else => return .invalid,
+        };
+        return .{ .key = key[0..wire.API_KEY_LEN].* };
+    }
+};
+
+/// Room for one short environment variable.
+const Env = struct {
+    buf: [1024]u8 = undefined,
+
+    /// The variable's text, empty if it isn't set; an error if it can't be
+    /// read or doesn't fit.
+    fn read(self: *Env, name: []const u8) ![]const u8 {
+        var fixed = std.heap.FixedBufferAllocator.init(&self.buf);
+        return std.process.getEnvVarOwned(fixed.allocator(), name) catch |err| switch (err) {
+            error.EnvironmentVariableNotFound => "",
+            else => err,
+        };
+    }
+
+    fn wipe(self: *Env) void {
+        std.crypto.secureZero(u8, &self.buf);
+    }
+};
+
+/// Whether FLO_PLAINTEXT_CLIENTS says the network is trusted.
+fn environmentTrusts() bool {
+    var env: Env = .{};
+    const text = env.read("FLO_PLAINTEXT_CLIENTS") catch return false;
+    return trusts(text);
+}
+
+fn trusts(text: []const u8) bool {
+    return std.mem.eql(u8, std.mem.trim(u8, text, &std.ascii.whitespace), "trusted-network");
+}
+
+/// Whether an address is this machine: 127.0.0.0/8, also as ::ffff:127.x, or
+/// ::1.
+fn isLoopback(address: std.net.Address) bool {
+    switch (address.any.family) {
+        std.posix.AF.INET => return std.mem.asBytes(&address.in.sa.addr)[0] == 127,
+        std.posix.AF.INET6 => {
+            const a = &address.in6.sa.addr;
+            const mapped = [_]u8{0} ** 10 ++ [_]u8{ 0xff, 0xff };
+            if (std.mem.startsWith(u8, a, &mapped)) return a[12] == 127;
+            return std.mem.eql(u8, a, &([_]u8{0} ** 15 ++ [_]u8{1}));
+        },
+        else => return false,
+    }
+}
+
+/// Whether err stays the same until someone changes the key, its grants, the
+/// namespace or the client's options. A worker stops on one: asking again
+/// gets the same answer.
+pub fn notForThisKey(err: anyerror) bool {
+    return err == FloError.Unauthorized or err == FloError.Forbidden or err == FloError.NoNamespace or
+        err == FloError.InvalidApiKey or err == FloError.KeyOffLoopback;
+}
 
 /// Read exactly n bytes from stream
 fn readExact(stream: std.net.Stream, buf: []u8) !void {
@@ -930,6 +1150,79 @@ test "retries stop at max_attempts and return the last refusal" {
     }
 }
 
+test "of the limits, only the start rate is sent again, however many tries it takes" {
+    const TestServer = @import("test_server.zig");
+    const Case = struct { body: []const u8, refused: u32, sent: u32 };
+    for ([_]Case{
+        .{ .body = "\x29\x00\x00busy", .refused = 1, .sent = 2 },
+        .{ .body = "\x29\x00\x00busy", .refused = 5, .sent = 6 }, // more than max_attempts
+        .{ .body = "\x2a\x00\x00busy", .refused = 5, .sent = 1 }, // memory_share
+    }) |c| {
+        var srv = try TestServer.OkServer.listen();
+        const refused: TestServer.Reply = .{ .status = 15, .body = c.body };
+        const all = [_]TestServer.Reply{refused} ** 5;
+        srv.replies = all[0..c.refused];
+        try srv.start();
+        defer srv.deinit();
+        try std.testing.expectEqual(if (c.sent > c.refused) StatusCode.ok else StatusCode.limit, try getThrough(&srv, fast_retry));
+        try std.testing.expectEqual(c.sent, srv.requests.load(.acquire));
+    }
+}
+
+test "a refusal that passes in moments is returned when it doesn't pass in time, or at once with retries off" {
+    defer retry.passes_within_ms = 5_000;
+    for ([_]struct { u8, []const u8, StatusCode }{
+        .{ 15, "\x29\x00\x00busy", .limit }, // start_rate
+        .{ 15, "\x2e\x00\x00busy", .limit }, // starts_busy
+        .{ 12, "\x32\x00\x00busy", .unavailable }, // keys_behind
+    }) |c| for ([_]struct { within: u64, timeout_ms: u32, attempts: u32 }{
+        .{ .within = 100, .timeout_ms = 60_000, .attempts = 4 },
+        .{ .within = 60_000, .timeout_ms = 100, .attempts = 4 },
+        .{ .within = 60_000, .timeout_ms = 60_000, .attempts = 1 },
+    }) |by| {
+        retry.passes_within_ms = by.within;
+        var srv = try ScriptServer.listen();
+        srv.rules = &.{.{ .op = .kv_get, .action = .{ .reply = .{ .status = c[0], .body = c[1] } } }};
+        try srv.start();
+        defer srv.deinit();
+        var client = Client.init(std.testing.allocator, srv.endpoint, .{ .timeout_ms = by.timeout_ms, .retry = .{ .max_attempts = by.attempts, .initial_backoff_ms = 5, .max_backoff_ms = 20 } });
+        defer client.deinit();
+        try client.connect();
+        var timer = try std.time.Timer.start();
+        var resp = try client.sendRequest(.kv_get, "default", "k", "", "");
+        defer resp.deinit();
+        const took = retry.elapsedMs(&timer);
+        try std.testing.expectEqual(c[2], resp.status);
+        try std.testing.expectEqualStrings("busy", client.lastError().?.message);
+        if (by.attempts == 1) {
+            try std.testing.expectEqual(1, srv.countOf(.kv_get));
+        } else try std.testing.expect(took >= 90 and took < 20_000);
+    };
+}
+
+test "a refusal with id 0 is the server's error and drops the connection; an answer to another request is refused" {
+    const TestServer = @import("test_server.zig");
+    const Case = struct { reply: TestServer.Reply, want: FloError, reason: ?types.Reason };
+    for ([_]Case{
+        .{ .reply = .{ .status = 15, .body = "\x2b\x00\x00busy", .id = 0 }, .want = FloError.Limit, .reason = .connections_per_address },
+        // Not sent again: the server closes after it.
+        .{ .reply = .{ .status = 10, .body = "\x0c\x00\x00busy", .id = 0 }, .want = FloError.Overloaded, .reason = .unclassified },
+        .{ .reply = .{ .status = 0, .body = "v", .id = 999 }, .want = FloError.IncompleteResponse, .reason = null },
+    }) |c| {
+        var srv = try TestServer.OkServer.listen();
+        srv.replies = &.{c.reply};
+        try srv.start();
+        defer srv.deinit();
+        var client = Client.init(std.testing.allocator, srv.endpoint, .{ .retry = fast_retry });
+        defer client.deinit();
+        try client.connect();
+        try std.testing.expectError(c.want, client.sendRequest(.kv_get, "default", "k", "", ""));
+        try std.testing.expect(!client.isConnected());
+        try std.testing.expectEqual(c.reason, if (client.lastError()) |last| last.reason else null);
+        try std.testing.expectEqual(@as(u32, 1), srv.requests.load(.acquire));
+    }
+}
+
 test "a client's retry policy is normalised: max below initial becomes initial" {
     var client = Client.init(std.testing.allocator, "localhost:9000", .{ .retry = .{ .initial_backoff_ms = 200, .max_backoff_ms = 5 } });
     defer client.deinit();
@@ -1029,4 +1322,285 @@ test "an answer claiming more data than an answer can hold is refused before it 
     // The failing allocator shows nothing was allocated for the claim.
     try std.testing.expectError(FloError.IncompleteResponse, client.sendRequest(.kv_get, "default", "k", "", ""));
     try std.testing.expect(!client.isConnected());
+}
+
+const ScriptServer = @import("test_server.zig").ScriptServer;
+const test_key = "flo_key_" ++ "0123456789abcdef" ** 5;
+const test_retry: retry.RetryPolicy = .{ .initial_backoff_ms = 1, .max_backoff_ms = 1 };
+
+/// The key a logged request carries, null for none; its checksum must cover it.
+fn keyOn(req: []const u8) !?[]const u8 {
+    try std.testing.expect(req.len >= 32);
+    try std.testing.expectEqual(req.len - 32, std.mem.readInt(u32, req[4..8], .little));
+    var crc = std.hash.crc.Crc32Iscsi.init();
+    crc.update(req[0..16]);
+    crc.update(req[20..]);
+    try std.testing.expectEqual(crc.final(), std.mem.readInt(u32, req[16..20], .little));
+    if (req[23] == 0) return null;
+    try std.testing.expectEqual(1, req[23]);
+    return req[req.len - test_key.len ..];
+}
+
+fn expectKeyOn(want: ?[]const u8, req: []const u8) !void {
+    const got = try keyOn(req);
+    if (want) |w| return std.testing.expectEqualStrings(w, got orelse return error.NoKey);
+    try std.testing.expect(got == null);
+}
+
+/// system.auth's answer: the key's state, no principal, and that a key is
+/// needed.
+fn keyState(comptime state: u8) @import("test_server.zig").Reply {
+    return .{ .status = 0, .body = &.{ state, 0, 1 } };
+}
+
+test "the key is shown on connecting, before any request, and not again" {
+    var srv = try ScriptServer.listen();
+    try srv.start();
+    defer srv.deinit();
+
+    var client = Client.init(std.testing.allocator, srv.endpoint, .{ .api_key = " " ++ test_key ++ "\n" });
+    defer client.deinit();
+    for (0..2) |i| {
+        if (i == 0) try client.connect() else try client.reconnect();
+        try std.testing.expectEqual(@as(u32, @intCast(i + 1)), srv.countOf(.system_auth));
+        const shown = srv.requestOf(.system_auth, @intCast(i));
+        try expectKeyOn(test_key, shown);
+        // An empty namespace, key and body, then the client's key.
+        try std.testing.expectEqualStrings("\x00" ** 4 ++ test_key, shown[32..]);
+        var r = try client.sendRequest(.kv_put, "ns", "k", "v", "");
+        r.deinit();
+        try expectKeyOn(null, srv.requestOf(.kv_put, @intCast(i)));
+    }
+}
+
+test "without a key, connecting sends nothing" {
+    var srv = try ScriptServer.listen();
+    try srv.start();
+    defer srv.deinit();
+    var client = Client.init(std.testing.allocator, srv.endpoint, .{});
+    defer client.deinit();
+    try client.connect();
+    var r = try client.sendRequest(.kv_put, "ns", "k", "v", "");
+    r.deinit();
+    try std.testing.expectEqual(0, srv.countOf(.system_auth));
+}
+
+test "a bad key fails connecting at once, and says why" {
+    var srv = try ScriptServer.listen();
+    srv.rules = &.{.{ .op = .system_auth, .action = .{ .reply = keyState(3) } }};
+    try srv.start();
+    defer srv.deinit();
+    var client = Client.init(std.testing.allocator, srv.endpoint, .{ .api_key = test_key });
+    defer client.deinit();
+    for (0..2) |i| {
+        try std.testing.expectError(FloError.Unauthorized, if (i == 0) client.connect() else client.reconnect());
+        try std.testing.expect(!client.isConnected());
+        try std.testing.expectEqual(types.Reason.bad_key, client.lastError().?.reason);
+        try std.testing.expectEqual(@as(u32, @intCast(i + 1)), srv.countOf(.system_auth));
+    }
+}
+
+test "a key the server can't judge yet is asked about again on the same connection, for a time" {
+    {
+        var srv = try ScriptServer.listen();
+        srv.rules = &.{
+            .{ .op = .system_auth, .nth = 0, .action = .{ .reply = keyState(4) } },
+            .{ .op = .system_auth, .nth = 1, .action = .{ .reply = keyState(4) } },
+        };
+        try srv.start();
+        defer srv.deinit();
+        var client = Client.init(std.testing.allocator, srv.endpoint, .{ .api_key = test_key });
+        defer client.deinit();
+        try client.connect();
+        try std.testing.expectEqual(1, srv.connections.load(.monotonic));
+        for ([_]?[]const u8{ test_key, null, null }, 0..) |want, i| try expectKeyOn(want, srv.requestOf(.system_auth, @intCast(i)));
+    }
+    defer retry.passes_within_ms = 5_000;
+    for ([_]struct { u64, u32 }{ .{ 100, 60_000 }, .{ 60_000, 100 } }) |by| {
+        retry.passes_within_ms = by[0];
+        var srv = try ScriptServer.listen();
+        srv.rules = &.{.{ .op = .system_auth, .action = .{ .reply = keyState(4) } }};
+        try srv.start();
+        defer srv.deinit();
+        var client = Client.init(std.testing.allocator, srv.endpoint, .{ .api_key = test_key, .timeout_ms = by[1] });
+        defer client.deinit();
+        var timer = try std.time.Timer.start();
+        const err = if (client.connect()) |_| return error.Connected else |e| e;
+        try std.testing.expect(retry.elapsedMs(&timer) < 20_000);
+        try std.testing.expectEqual(FloError.Unavailable, err);
+        try std.testing.expect(client.refusedUnrun(err) and !notForThisKey(err) and !client.isConnected());
+    }
+}
+
+test "reconnect goes on until the server knows the key" {
+    defer retry.passes_within_ms = 5_000;
+    retry.passes_within_ms = 0;
+    var srv = try ScriptServer.listen();
+    srv.rules = &.{.{ .op = .system_auth, .nth = 0, .action = .{ .reply = keyState(4) } }};
+    try srv.start();
+    defer srv.deinit();
+    var client = Client.init(std.testing.allocator, srv.endpoint, .{ .api_key = test_key });
+    defer client.deinit();
+    try client.reconnect();
+    try std.testing.expect(client.isConnected());
+    try std.testing.expectEqual(2, srv.connections.load(.monotonic));
+}
+
+test "a timeout while the server is asked again about a key says that the key isn't known yet" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var srv = try ScriptServer.listen();
+    srv.rules = &.{
+        .{ .op = .system_auth, .nth = 0, .action = .{ .reply = keyState(4) } },
+        .{ .op = .system_auth, .action = .stall },
+    };
+    try srv.start();
+    defer srv.deinit();
+    var client = Client.init(std.testing.allocator, srv.endpoint, .{ .api_key = test_key, .timeout_ms = 1000 });
+    defer client.deinit();
+    try std.testing.expectError(FloError.Unavailable, client.connect());
+    try std.testing.expectEqual(types.Reason.keys_behind, client.lastError().?.reason);
+    try std.testing.expectEqual(@as(u32, 2), srv.countOf(.system_auth));
+    try std.testing.expect(!client.isConnected());
+}
+
+test "connecting with a key needs an answer in time, and one that says the key's state" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    for ([_]struct { ScriptServer.Action, FloError }{
+        .{ .stall, FloError.Timeout },
+        .{ .{ .reply = keyState(2) }, FloError.IncompleteResponse },
+        .{ .{ .reply = keyState(9) }, FloError.IncompleteResponse },
+    }) |c| {
+        var srv = try ScriptServer.listen();
+        srv.rules = &.{.{ .op = .system_auth, .action = c[0] }};
+        try srv.start();
+        defer srv.deinit();
+        var client = Client.init(std.testing.allocator, srv.endpoint, .{ .api_key = test_key, .timeout_ms = 100 });
+        defer client.deinit();
+        try std.testing.expectError(c[1], client.connect());
+        try std.testing.expect(!client.isConnected());
+    }
+}
+
+test "a client whose text is no key connects nowhere" {
+    const secret = test_key[8..];
+    for ([_][]const u8{ "", "flo_key_", test_key[0 .. test_key.len - 1], test_key ++ "0", "flo_key_" ++ "ABCDEF0123456789" ** 5, "flo_kez_" ++ secret, "flo_key_" ++ "g" ** 80 }) |bad| {
+        var srv = try ScriptServer.listen();
+        try srv.start();
+        var client = Client.init(std.testing.allocator, srv.endpoint, .{ .api_key = bad });
+        try std.testing.expectError(FloError.InvalidApiKey, client.connect());
+        // At once, not after the reconnect's five minutes.
+        try std.testing.expectError(FloError.InvalidApiKey, client.reconnect());
+        client.deinit();
+        srv.deinit();
+        try std.testing.expectEqual(0, srv.connections.load(.monotonic));
+    }
+}
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+test "the key is the option's, else FLO_API_KEY's, and FLO_PLAINTEXT_CLIENTS trusts the network" {
+    if (!builtin.link_libc or builtin.os.tag == .windows) return error.SkipZigTest;
+    defer _ = unsetenv("FLO_API_KEY");
+    defer _ = unsetenv("FLO_PLAINTEXT_CLIENTS");
+    const other = "flo_key_" ++ "f" ** 80;
+
+    _ = unsetenv("FLO_API_KEY");
+    try std.testing.expect(ApiKey.resolve(null) == .none);
+    _ = setenv("FLO_API_KEY", "", 1);
+    try std.testing.expect(ApiKey.resolve(null) == .none);
+    _ = setenv("FLO_API_KEY", other ++ "\n", 1);
+    try std.testing.expectEqualStrings(other, &ApiKey.resolve(null).key);
+    try std.testing.expectEqualStrings(test_key, &ApiKey.resolve(test_key).key);
+    _ = setenv("FLO_API_KEY", "secret", 1);
+    try std.testing.expect(ApiKey.resolve(null) == .invalid);
+    // Longer than the room for it: refused, not read as unset.
+    _ = setenv("FLO_API_KEY", "f" ** 2000, 1);
+    try std.testing.expect(ApiKey.resolve(null) == .invalid);
+
+    for ([_]struct { [*:0]const u8, bool }{ .{ "", false }, .{ "yes", false }, .{ " trusted-network\n", true } }) |c| {
+        _ = setenv("FLO_PLAINTEXT_CLIENTS", c[0], 1);
+        const client = Client.init(std.testing.allocator, "localhost:1", .{});
+        try std.testing.expectEqual(c[1], client.trusted_network);
+    }
+}
+
+test "a key leaves the machine only on a trusted network" {
+    // 0.0.0.0 reaches this machine and isn't a loopback address, so it
+    // stands in for another host.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var srv = try ScriptServer.listen();
+    try srv.start();
+    defer srv.deinit();
+    var buf: [32]u8 = undefined;
+    const endpoint = try std.fmt.bufPrint(&buf, "0.0.0.0:{d}", .{srv.server.listen_address.getPort()});
+
+    var refused = Client.init(std.testing.allocator, endpoint, .{ .api_key = test_key });
+    defer refused.deinit();
+    try std.testing.expectError(FloError.KeyOffLoopback, refused.connect());
+    try std.testing.expectError(FloError.KeyOffLoopback, refused.reconnect());
+    try std.testing.expect(!refused.isConnected());
+    try std.testing.expectEqual(0, srv.connections.load(.monotonic));
+
+    var keyless = Client.init(std.testing.allocator, endpoint, .{});
+    try keyless.connect();
+    keyless.deinit();
+
+    var trusted = Client.init(std.testing.allocator, endpoint, .{ .api_key = test_key, .trusted_network = true });
+    defer trusted.deinit();
+    try trusted.connect();
+    try expectKeyOn(test_key, srv.requestOf(.system_auth, 0));
+}
+
+test "only a loopback address is this machine" {
+    for ([_]struct { []const u8, bool }{
+        .{ "127.0.0.1", true },         .{ "127.8.9.1", true }, .{ "::1", true },
+        .{ "::ffff:127.0.0.1", true },  .{ "10.0.0.7", false }, .{ "128.0.0.1", false },
+        .{ "::ffff:10.0.0.7", false },  .{ "::", false },       .{ "0.0.0.0", false },
+        .{ "2001:db8::7f00:1", false },
+    }) |c| try std.testing.expectEqual(c[1], isLoopback(try std.net.Address.parseIp(c[0], 1)));
+}
+
+test "a key's refusal is returned and never sent again; one the node can't judge yet is" {
+    const cases = [_]struct { u8, []const u8, FloError, types.Reason }{
+        .{ 7, "\x2f\x00\x00says the server", FloError.Unauthorized, .no_key },
+        .{ 7, "\x30\x00\x00says the server", FloError.Unauthorized, .bad_key },
+        .{ 16, "\x33\x00\x00says the server", FloError.Forbidden, .role_too_low },
+        .{ 14, "\x0d\x00\x00says the server", FloError.NoNamespace, .not_found },
+    };
+    for (cases) |c| {
+        var srv = try ScriptServer.listen();
+        srv.rules = &.{.{ .op = .kv_put, .action = .{ .reply = .{ .status = c[0], .body = c[1] } } }};
+        try srv.start();
+        defer srv.deinit();
+        var client = Client.init(std.testing.allocator, srv.endpoint, .{ .retry = test_retry });
+        defer client.deinit();
+        try client.connect();
+        var r = try client.sendRequest(.kv_put, "ns", "k", "v", "");
+        defer r.deinit();
+        try std.testing.expectEqual(@as(anyerror, c[2]), @as(anyerror, r.status.toError()));
+        try std.testing.expect(notForThisKey(r.status.toError()));
+        try std.testing.expectEqual(c[3], client.lastError().?.reason);
+        try std.testing.expectEqualStrings("says the server", client.lastError().?.message);
+        try std.testing.expectEqual(1, srv.countOf(.kv_put));
+    }
+    for ([_][]const u8{ "\x31\x00\x00later", "\x32\x00\x00later" }) |body| {
+        var srv = try ScriptServer.listen();
+        srv.rules = &.{.{ .op = .kv_put, .nth = 0, .action = .{ .reply = .{ .status = 12, .body = body } } }};
+        try srv.start();
+        defer srv.deinit();
+        var client = Client.init(std.testing.allocator, srv.endpoint, .{ .retry = test_retry });
+        defer client.deinit();
+        try client.connect();
+        var r = try client.sendRequest(.kv_put, "ns", "k", "v", "");
+        defer r.deinit();
+        try std.testing.expect(r.isOk());
+        try std.testing.expectEqual(2, srv.countOf(.kv_put));
+    }
+}
+
+test "deinit wipes the key" {
+    var client = Client.init(std.testing.allocator, "localhost:1", .{ .api_key = test_key });
+    client.deinit();
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.asBytes(&client), test_key[8..24]) == null);
 }
