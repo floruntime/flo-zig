@@ -1,0 +1,10 @@
+.{
+    .name = .package,
+    .version = "0.0.0",
+    .fingerprint = 0xde68679538f0e6db,
+    .minimum_zig_version = "0.15.0",
+    .dependencies = .{
+        .flo = .{ .path = "../.." },
+    },
+    .paths = .{""},
+}
