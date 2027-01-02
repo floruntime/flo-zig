@@ -4,8 +4,8 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    // Main library module
-    const flo_module = b.createModule(.{
+    // The module a package that depends on this one gets by name.
+    const flo_module = b.addModule("flo", .{
         .root_source_file = b.path("src/flo.zig"),
         .target = target,
         .optimize = optimize,
